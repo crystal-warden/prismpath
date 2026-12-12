@@ -27,6 +27,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 from typing import Any, Optional
 
 
@@ -351,30 +352,79 @@ def manifest_hash(m: dict) -> str:
     return sha256_hex(canon2_bytes({k: m[k] for k in m if k != "manifest_hash"}))
 
 
+def _temp_beside(path: str) -> str:
+    """A temporary name beside `path` that no other writer shares: the process id and a random token, so two writers of one
+    target (two processes, or two threads) never write into the same temporary file. It still ends in `.tmp`."""
+    return f"{path}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+
+
+def _remove_quietly(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
 def atomic_write(path, data: str, encoding: str = "utf-8") -> None:
     """Write text so a reader sees the old file or the new one, never a torn one: parent directory
-    created, temp file beside the target, flushed and fsynced, then os.replace."""
+    created, temp file beside the target, flushed and fsynced, then os.replace. A failed write leaves no temp file."""
     path = os.fspath(path)
     d = os.path.dirname(os.path.abspath(path))
     os.makedirs(d, exist_ok=True)
-    tmp = f"{path}.tmp"
-    with open(tmp, "w", encoding=encoding) as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    tmp = _temp_beside(path)
+    try:
+        with open(tmp, "w", encoding=encoding) as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        _remove_quietly(tmp)
+        raise
 
 
-def atomic_write_bytes(path, data: bytes) -> None:
-    """`atomic_write` for bytes: the old file or the new one, never a torn one."""
+def atomic_write_bytes(path, data: bytes, mode: Optional[int] = None) -> None:
+    """`atomic_write` for bytes: the old file or the new one, never a torn one. `mode` given, the file has that mode
+    from before its first byte is written, whatever the umask."""
     path = os.fspath(path)
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    tmp = f"{path}.tmp"
-    with open(tmp, "wb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    tmp = _temp_beside(path)
+    try:
+        if mode is None:
+            handle = open(tmp, "xb")
+        else:
+            descriptor = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+            if os.name != "nt":
+                os.fchmod(descriptor, mode)
+            handle = os.fdopen(descriptor, "wb")
+        with handle as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        _remove_quietly(tmp)
+        raise
+
+
+def durable_write_bytes(path, data: bytes, mode: Optional[int] = None) -> None:
+    """The one durable write for a file that must survive a power cut: the file is fsynced, renamed into place, and the
+    directory that holds the name is fsynced, so the new name never outlives its data. `mode` is as in
+    `atomic_write_bytes`."""
+    atomic_write_bytes(path, data, mode)
+    fsync_dir(os.path.dirname(os.path.abspath(os.fspath(path))))
+
+
+def fsync_dir(directory) -> None:
+    """Make a rename or a removal in `directory` durable. Windows cannot open a directory, and its rename is
+    not covered by this call."""
+    if os.name == "nt":
+        return
+    descriptor = os.open(os.fspath(directory), os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def safe_name(name: str) -> str:

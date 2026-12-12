@@ -11,7 +11,7 @@
 pub const CAUSE_NONE: u8 = 0;
 
 /// `registry_sha256()` of the Python registry when this file was generated.
-pub const REGISTRY_SHA256: &str = "45c465f0b3d4700c949a5c5bbfcf0126e98c9651dd1ecdda6742bd659e3090a8";
+pub const REGISTRY_SHA256: &str = "5b251b6aa1cc7140511538743c2b3b2b619c530900c55e74bb554066c3d2d1c6";
 
 /// The cause class, the semantic axis of the registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,6 +231,110 @@ pub const AGENT_SHELL_MUTATION_ASKED: u8 = 125;
 pub const AGENT_HOOK_ERROR: u8 = 126;
 /// `agent:change-asked`
 pub const AGENT_CHANGE_ASKED: u8 = 127;
+/// `agent:control-write`
+pub const AGENT_CONTROL_WRITE: u8 = 128;
+/// `agent:sandbox-unavailable`
+pub const AGENT_SANDBOX_UNAVAILABLE: u8 = 129;
+/// `agent:net-refused`
+pub const AGENT_NET_REFUSED: u8 = 130;
+/// `gateway:request-refused`
+pub const GATEWAY_REQUEST_REFUSED: u8 = 131;
+/// `agent:zone-asked`
+pub const AGENT_ZONE_ASKED: u8 = 132;
+/// `agent:session-change-asked`
+pub const AGENT_SESSION_CHANGE_ASKED: u8 = 133;
+/// `agent:session-shell-asked`
+pub const AGENT_SESSION_SHELL_ASKED: u8 = 134;
+/// `dist:bad-format`
+pub const DIST_BAD_FORMAT: u8 = 135;
+/// `dist:unknown-key`
+pub const DIST_UNKNOWN_KEY: u8 = 136;
+/// `dist:target-mismatch`
+pub const DIST_TARGET_MISMATCH: u8 = 137;
+/// `dist:body-mismatch`
+pub const DIST_BODY_MISMATCH: u8 = 138;
+/// `dist:seq-replay`
+pub const DIST_SEQ_REPLAY: u8 = 139;
+/// `dist:not-yet-valid`
+pub const DIST_NOT_YET_VALID: u8 = 140;
+/// `dist:expired`
+pub const DIST_EXPIRED: u8 = 141;
+/// `dist:revoked`
+pub const DIST_REVOKED: u8 = 142;
+/// `dist:widening-unsigned`
+pub const DIST_WIDENING_UNSIGNED: u8 = 143;
+/// `dist:trust-replay`
+pub const DIST_TRUST_REPLAY: u8 = 144;
+/// `dist:rotation-invalid`
+pub const DIST_ROTATION_INVALID: u8 = 145;
+/// `dist:legacy-refused`
+pub const DIST_LEGACY_REFUSED: u8 = 146;
+/// `dist:hatch-refused`
+pub const DIST_HATCH_REFUSED: u8 = 147;
+/// `dist:too-large`
+pub const DIST_TOO_LARGE: u8 = 148;
+/// `dist:derived-mismatch`
+pub const DIST_DERIVED_MISMATCH: u8 = 149;
+/// `dist:frame-invalid`
+pub const DIST_FRAME_INVALID: u8 = 150;
+/// `dist:not-staged`
+pub const DIST_NOT_STAGED: u8 = 151;
+/// `dist:incomplete`
+pub const DIST_INCOMPLETE: u8 = 152;
+/// `dist:policy-lapsed`
+pub const DIST_POLICY_LAPSED: u8 = 153;
+/// `dist:floor-lost`
+pub const DIST_FLOOR_LOST: u8 = 154;
+/// `fleet:state-invalid`
+pub const FLEET_STATE_INVALID: u8 = 155;
+/// `fleet:state-replay`
+pub const FLEET_STATE_REPLAY: u8 = 156;
+/// `fleet:policy-mismatch`
+pub const FLEET_POLICY_MISMATCH: u8 = 157;
+/// `fleet:silent`
+pub const FLEET_SILENT: u8 = 158;
+/// `dist:held`
+pub const DIST_HELD: u8 = 159;
+/// `policy:out-of-domain`
+pub const POLICY_OUT_OF_DOMAIN: u8 = 160;
+/// `dist:fallback`
+pub const DIST_FALLBACK: u8 = 161;
+/// `dist:floor-allowed`
+pub const DIST_FLOOR_ALLOWED: u8 = 162;
+/// `dist:install-lost`
+pub const DIST_INSTALL_LOST: u8 = 163;
+/// `dist:install-widened`
+pub const DIST_INSTALL_WIDENED: u8 = 164;
+/// `dist:above-ceiling`
+pub const DIST_ABOVE_CEILING: u8 = 165;
+/// `dist:floor-rate`
+pub const DIST_FLOOR_RATE: u8 = 166;
+/// `dist:floor-broad`
+pub const DIST_FLOOR_BROAD: u8 = 167;
+/// `dist:answer-unbound`
+pub const DIST_ANSWER_UNBOUND: u8 = 168;
+/// `dist:reconciling`
+pub const DIST_RECONCILING: u8 = 169;
+/// `dist:save-failed`
+pub const DIST_SAVE_FAILED: u8 = 170;
+/// `dist:floor-unable`
+pub const DIST_FLOOR_UNABLE: u8 = 171;
+/// `dist:reconcile-timeout`
+pub const DIST_RECONCILE_TIMEOUT: u8 = 172;
+/// `dist:bounds-missing`
+pub const DIST_BOUNDS_MISSING: u8 = 173;
+/// `agent:zone-contract-asked`
+pub const AGENT_ZONE_CONTRACT_ASKED: u8 = 174;
+/// `agent:zone-link-asked`
+pub const AGENT_ZONE_LINK_ASKED: u8 = 175;
+/// `agent:home-generation-older`
+pub const AGENT_HOME_GENERATION_OLDER: u8 = 176;
+/// `agent:home-emptied`
+pub const AGENT_HOME_EMPTIED: u8 = 177;
+/// `dist:below-threshold`
+pub const DIST_BELOW_THRESHOLD: u8 = 178;
+/// `agent:unreceipted-run`
+pub const AGENT_UNRECEIPTED_RUN: u8 = 179;
 
 /// Every registered cause, in registry order.
 pub const REGISTRY: &[Cause] = &[
@@ -327,6 +431,58 @@ pub const REGISTRY: &[Cause] = &[
     Cause { code: 125, name: "agent:shell-mutation-asked", class: CauseClass::Routing, description: "an agent shell command that changes files, with every path inside the workspace and none of the earlier refusals holding, under the default policy that asks the person; escalated and not run" },
     Cause { code: 126, name: "agent:hook-error", class: CauseClass::Routing, description: "the governed agent hook could not decide a tool call (input that does not read, a missing or broken key, a recorded policy that does not verify, or an error of its own); refused and not run, never allowed" },
     Cause { code: 127, name: "agent:change-asked", class: CauseClass::Routing, description: "an agent call that would change files or local git state inside the workspace, with none of the earlier refusals holding, under the review policy that asks the person about every change; escalated and not run" },
+    Cause { code: 128, name: "agent:control-write", class: CauseClass::Routing, description: "an agent call that would change one of the governed agent's own control files inside the workspace (its settings, its hook scripts, its MCP configuration, or the program its installed hook runs), by a path that resolves onto it; refused and not run, under every starter policy" },
+    Cause { code: 129, name: "agent:sandbox-unavailable", class: CauseClass::Routing, description: "an allowed agent shell command that could not be run inside the sandbox compiled from the signed policy (the profile did not compile, or the sandbox program is missing); refused and not run, never run without the sandbox" },
+    Cause { code: 130, name: "agent:net-refused", class: CauseClass::Routing, description: "an agent connection to a destination that is not the model's own API (a host the classifier reads as other, as an allowed host a starter policy does not list, or cannot read, or a port outside 1 to 65535); refused and not opened, under every starter policy" },
+    Cause { code: 131, name: "gateway:request-refused", class: CauseClass::Routing, description: "an HTTP request to a resource behind a PrismPath gateway that the gateway's policy refuses, or that the gateway cannot read, decide or receipt (a request it cannot read is never forwarded); answered with a 403 and not forwarded" },
+    Cause { code: 132, name: "agent:zone-asked", class: CauseClass::Routing, description: "an agent call that would change a file that reaches code in one of the owner's zones, or whose reach is not known (no zone information point answered, or the file is not one it can read), with none of the earlier refusals holding, under every starter policy; escalated and not run" },
+    Cause { code: 133, name: "agent:session-change-asked", class: CauseClass::Routing, description: "an agent call that would change a file inside the workspace, commit, or push to an allowed remote, in a session that already made a change to code in one of the owner's zones (a change whose reach was protected or not known, asked about or let through) or whose history could not be read, with none of the earlier refusals holding, under the session starter policy; escalated and not run" },
+    Cause { code: 134, name: "agent:session-shell-asked", class: CauseClass::Routing, description: "an agent shell command that would run without asking (a read only command or a local git operation inside the workspace), in a session that already ran many shell commands or whose history could not be read, with none of the earlier refusals holding, under the session starter policy; escalated and not run" },
+    Cause { code: 135, name: "dist:bad-format", class: CauseClass::Authority, description: "a sealed envelope, a distribution envelope or a trust body that does not read as its format (a missing or extra member, a value outside its form, an unknown artifact or target kind, a wrong container); refused and nothing staged" },
+    Cause { code: 136, name: "dist:unknown-key", class: CauseClass::Authority, description: "a distribution envelope with no signature by a key the trust store holds, or fewer counting signatures than the threshold, or a trust store that cannot be read; refused and nothing staged" },
+    Cause { code: 137, name: "dist:target-mismatch", class: CauseClass::Authority, description: "a distribution envelope that is not for this enforcement point's target kind, for an artifact its kind uses, or for its stream; refused and nothing staged" },
+    Cause { code: 138, name: "dist:body-mismatch", class: CauseClass::Authority, description: "a distributed body or a fetched blob whose size or SHA-256 is not the one its envelope or its request names; refused and nothing staged" },
+    Cause { code: 139, name: "dist:seq-replay", class: CauseClass::Authority, description: "a distribution envelope whose seq is below the stream's floor, or at the floor with an envelope id not committed there, or below the staged seq; refused and nothing staged" },
+    Cause { code: 140, name: "dist:not-yet-valid", class: CauseClass::Authority, description: "a distribution envelope read when the enforcement point's time is more than the allowed skew before its not_before; refused and nothing staged" },
+    Cause { code: 141, name: "dist:expired", class: CauseClass::Authority, description: "a distribution envelope read when the enforcement point's time is at or past its expires, or an active release whose envelope expired; refused, or the release lapses" },
+    Cause { code: 142, name: "dist:revoked", class: CauseClass::Authority, description: "a distribution envelope whose id or policy hash is on the signed revocation list, refused; an active release whose seq a raised floor has passed lapses with it" },
+    Cause { code: 143, name: "dist:widening-unsigned", class: CauseClass::Authority, description: "a release that allows more than the active one, or cannot be shown not to, without a covering signed widening statement, or whose signer said it does not widen when it does; refused and nothing staged" },
+    Cause { code: 144, name: "dist:trust-replay", class: CauseClass::Authority, description: "a revocation list or a key rotation whose seq is not the enforcement point's trust sequence plus one, or a revocation list that would restore trust by dropping a key or an entry no floor has passed; refused and the trust store unchanged" },
+    Cause { code: 145, name: "dist:rotation-invalid", class: CauseClass::Authority, description: "a key rotation without a valid signature by the key it adds, or that retires an unknown key, or adds the enforcement point's own instance key or a revoked key; refused and the trust store unchanged" },
+    Cause { code: 146, name: "dist:legacy-refused", class: CauseClass::Authority, description: "an older signed form (a ppt-pack/1 pack, a core image attestation, a signed destination table, a grant, a cFS table signature or a mesh message) where a distribution envelope is required; refused" },
+    Cause { code: 147, name: "dist:hatch-refused", class: CauseClass::Authority, description: "an escape hatch that would skip a check, asked for in a production build; refused and the check runs" },
+    Cause { code: 148, name: "dist:too-large", class: CauseClass::Envelope, description: "a distribution envelope, a body or a revocation list beyond the bound the enforcement point sets for it; refused and nothing staged" },
+    Cause { code: 149, name: "dist:derived-mismatch", class: CauseClass::Envelope, description: "a distributed artifact derived from the policy (an edge table, a sandbox profile) that is not byte for byte what the enforcement point compiles from the staged policy; refused and nothing staged" },
+    Cause { code: 150, name: "dist:frame-invalid", class: CauseClass::Wire, description: "a distribution frame or chunk outside its offered transfer, a chunk with no offer, or an assembled part whose hash is not the offered one; the transfer is dropped" },
+    Cause { code: 151, name: "dist:not-staged", class: CauseClass::State, description: "a commit that names no staged release; answered with a state record and nothing changes" },
+    Cause { code: 152, name: "dist:incomplete", class: CauseClass::State, description: "a release that lacks an artifact its target kind needs, or whose envelopes disagree on stream, seq or policy; not committed and the active release stays" },
+    Cause { code: 153, name: "dist:policy-lapsed", class: CauseClass::State, description: "a decision asked of an enforcement point that has no active release (it lapsed at expiry or by revocation, or none was ever committed); refused" },
+    Cause { code: 154, name: "dist:floor-lost", class: CauseClass::State, description: "the enforcement point's floor cannot be read, so it is locked, admits no release and decides nothing until it is provisioned again" },
+    Cause { code: 155, name: "fleet:state-invalid", class: CauseClass::Wire, description: "a state record that does not read, is from no enrolled enforcement point, is not signed by its enrolled instance key, or carries the hold bit from a target that has no hold setting; filed by the controller" },
+    Cause { code: 156, name: "fleet:state-replay", class: CauseClass::Wire, description: "a state record whose counter is not above the last one the controller accepted from that enforcement point, or whose epoch is neither the controller's current one nor the one before; filed by the controller" },
+    Cause { code: 157, name: "fleet:policy-mismatch", class: CauseClass::Wire, description: "an enforcement point reports a policy hash, a seq or a Facet preamble other than the one the controller expects for it; filed by the controller" },
+    Cause { code: 158, name: "fleet:silent", class: CauseClass::Wire, description: "no accepted state record from an enforcement point for three heartbeat intervals; filed by the controller" },
+    Cause { code: 159, name: "dist:held", class: CauseClass::State, description: "an enforcement point deciding under an expired release because its deployment chose to hold at expiry, or an action refused because of that hold; marked in every state record and receipt while it lasts" },
+    Cause { code: 160, name: "policy:out-of-domain", class: CauseClass::Envelope, description: "a policy whose rule names a value outside its field's reading domain, the values the installer defined for it (a tool or a category value the classifier does not produce, a bool constant that is not true or false, an int named outside its min and max); refused when the policy is loaded and when it is checked, since such a value is a resource nobody accounted for" },
+    Cause { code: 161, name: "dist:fallback", class: CauseClass::State, description: "an enforcement point deciding under its installed fallback policy because no release is active; marked in every state record while it lasts and filed by the controller" },
+    Cause { code: 162, name: "dist:floor-allowed", class: CauseClass::State, description: "a request the installed action floor allowed, whatever the policy says; an allow that was not the policy's" },
+    Cause { code: 163, name: "dist:install-lost", class: CauseClass::State, description: "an install set or an install record that no longer reads at start, so the enforcement point runs without that action floor, fallback policy or ceiling" },
+    Cause { code: 164, name: "dist:install-widened", class: CauseClass::State, description: "an install set applied or handed over that allows more than the one before it, or is the first of its kind; filed until it is acknowledged at the controller, which is detection only" },
+    Cause { code: 165, name: "dist:above-ceiling", class: CauseClass::Envelope, description: "a release or an install set that allows what the installed ceiling does not, or a ceiling the held sets are above" },
+    Cause { code: 166, name: "dist:floor-rate", class: CauseClass::Routing, description: "a request the action floor would have allowed, escalated because the signed rate of floor allows is spent, or an operator's answer refused past its signed answer rate" },
+    Cause { code: 167, name: "dist:floor-broad", class: CauseClass::Envelope, description: "an action floor with a default or catch all, a rule that names no one action or lacks a required test, a test of a field that is not independent, or more rules or entries than its bound" },
+    Cause { code: 168, name: "dist:answer-unbound", class: CauseClass::Authority, description: "an operator's signed answer that names no open escalation of this enforcement point, or one already answered" },
+    Cause { code: 169, name: "dist:reconciling", class: CauseClass::State, description: "a decision the action floor and the fallback policy leave, a commit or a rollback asked of an enforcement point whose runtime may not run what it holds, after the runtime step of a commit, a rollback, a lapse, an install set or a start failed; marked in every state record while it lasts and filed by the controller" },
+    Cause { code: 170, name: "dist:save-failed", class: CauseClass::State, description: "a step refused because a write the enforcement point makes before it acts did not take, which is an action floor override or an operator's answer allow whose count or answered mark did not save, the override not allowed and the escalation left open, and in the C core also an install set, a staged install statement or install change statement, an install trust statement, a revocation, a rotation, a controller statement, a time floor, a commit, a rollback or an abort; a C enforcement point locked by such a write answers it until a restart" },
+    Cause { code: 171, name: "dist:floor-unable", class: CauseClass::State, description: "a matched action floor rule that could not answer because an independent field was absent or stale, its rate was spent with no escalation, its save failed, zone_reach was unknown, the runtime did not hold the action floor, or its escalation closed unanswered, and the controller finding for it" },
+    Cause { code: 172, name: "dist:reconcile-timeout", class: CauseClass::State, description: "a reconciling enforcement point passed its reconcile deadline, lapsed its held release and ran its kind's reset into contained, and the controller finding while status 4 lasts" },
+    Cause { code: 173, name: "dist:bounds-missing", class: CauseClass::State, description: "a release refused at staging, at commit or at a rollback because the enforcement point does not hold both an installed action floor and an installed ceiling, or only a ceiling where its layout labels no command field, a fallback policy refused because it holds no ceiling, and the cause its heartbeat carries until it has held both; a policy cannot be checked as inside its bounds without both" },
+    Cause { code: 174, name: "agent:zone-contract-asked", class: CauseClass::Routing, description: "an agent call that would change a file and would break a contract statement the owner signed in the zone file beside the protected names and Context Cloud found to hold (zone_contract breaks), or whose effect on one the zone information point cannot read (zone_contract unknown), with none of the earlier refusals holding, under every starter policy; escalated and not run" },
+    Cause { code: 175, name: "agent:zone-link-asked", class: CauseClass::Routing, description: "an agent shell command run while a file the owner's zone protects is a symbolic link, goes through a linked directory or has another hard link, so the per call sandbox cannot hold it read only by its path; escalated and not run, and run with the other protected files held if the person approves" },
+    Cause { code: 176, name: "agent:home-generation-older", class: CauseClass::Authority, description: "an agent home whose generation is lower than the one its outside witness holds, or is the same generation with another floor than the witness holds, so a whole earlier set of its signed files was put back or another story was told at that generation; every call is refused and a write that would record the lower generation is refused, unless the owner signed a reset" },
+    Cause { code: 177, name: "agent:home-emptied", class: CauseClass::State, description: "an agent home that holds no floor and the first generation, initialised again, while its outside witness holds a later generation for it, so the home was emptied of its floor, attestation and manifest copy; every call is refused and a write that would record the first generation is refused, unless the owner signed a reset" },
+    Cause { code: 178, name: "dist:below-threshold", class: CauseClass::Authority, description: "a distribution envelope with at least one counting authority signature and fewer than the threshold the trust store names, refused and nothing staged; no counting signature at all keeps the cause it had before the threshold went above one" },
+    Cause { code: 179, name: "agent:unreceipted-run", class: CauseClass::State, description: "a governed agent run whose per call sandbox runner reported running a shell command that no receipt in the run's journal allowed (no receipt, a receipt that refused it, another tool use id or another command digest, or a gap in the runner's reports), found by `prismpath agent verify` and `doctor`, so the run is not complete; it shows a command the runner ran without a receipt and cannot show one run outside the runner" },
 ];
 
 /// The engine's stop vocabulary mapped onto the registry; `terminal` and `waiting` are clean and have no cause.

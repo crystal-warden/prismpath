@@ -19,7 +19,7 @@ Format (human-authored, git-diffable):
     Summarize and finish.
 
 Each `## heading` is a node; the prose under it is the node's instruction. Lines of the form
-`-> target: condition` are outgoing edges (natural-language conditions). A node with no edges
+`-> node: condition` are outgoing edges (natural-language conditions). A node with no edges
 is terminal.
 """
 from __future__ import annotations
@@ -34,6 +34,11 @@ HEAD_RE = re.compile(r"^\s*##\s+(.+?)\s*$")
 # Node annotation, e.g. `@checkpoint(unit=alert.id, proof=verdict, gate=staged_ok)` — an extension
 # slot on a node (the control plane reads it; the kernel just parses it). Keeps the heading clean.
 ANNO_RE = re.compile(r"^\s*@(\w+)\s*\((.*)\)\s*$")
+# A rule of a rules source (prismpath/kernel/policy_source.py): `-> refuse <cause name>: ...` or `-> escalate
+# <cause name>: ...`. The space after the decision means EDGE_RE never reads it, so without this check a rules
+# source would parse as a flow whose refusals are prose. The parser refuses the file instead.
+RULES_LINE_RE = re.compile(r"^\s*-?\s*->\s*(refuse|escalate)\s+\S+?:(\s|$)")
+RULES_SUFFIX = ".rules.md"
 
 # Input bounds. A flow is human-authored routing config, not a data payload: real ones are a handful
 # of nodes and a few KiB. These caps keep an untrusted or accidental oversized document from
@@ -48,6 +53,23 @@ class ParseError(ValueError):
     """A flow document could not be parsed within its input bounds. Subclasses ValueError so callers
     that already funnel bad input to a client error (e.g. Mission Control's 400 envelope) route it
     without special-casing."""
+
+
+class FlowInputError(ValueError):
+    """A request about a flow that the flow cannot answer, such as a node name it does not have. The message is the
+    one line the person at the terminal can act on; `prismpath.cli` prints it and exits 2, so the kernel does not
+    import the CLI to say so."""
+
+
+class RulesSourceError(ParseError):
+    """The document is a rules source, not a flow. Its rules are compiled by `prismpath policy compile`, and
+    reading them as flow edges would drop every refusal and escalation."""
+
+
+def _rules_source(line_number: int) -> RulesSourceError:
+    return RulesSourceError(
+        f"line {line_number} is a rule of a rules source, not a flow edge. A rules source is compiled with "
+        f"`prismpath policy compile` and read back with `prismpath policy render`")
 
 
 def _parse_anno_args(argstr: str) -> dict:
@@ -73,7 +95,7 @@ def _parse_anno_args(argstr: str) -> dict:
 class Node:
     name: str
     instruction: str = ""
-    edges: List[Tuple[str, str]] = field(default_factory=list)  # (target, condition)
+    edges: List[Tuple[str, str]] = field(default_factory=list)  # (the node the edge leads to, condition)
     annotations: Dict[str, dict] = field(default_factory=dict)  # {name: {arg: value}}
 
     @property
@@ -117,7 +139,10 @@ def parse(text: str) -> Graph:
         if cur is not None:
             cur.instruction = "\n".join(instr_lines).strip()
 
-    for line in body.splitlines():
+    body_offset = text[:len(text) - len(body)].count("\n")
+    for line_number, line in enumerate(body.splitlines(), start=body_offset + 1):
+        if RULES_LINE_RE.match(line):
+            raise _rules_source(line_number)
         head_match = HEAD_RE.match(line)
         if head_match:
             flush()
@@ -164,6 +189,10 @@ def parse_file(path: str) -> Graph:
         raise ParseError(
             f"flow file {os.path.basename(path)!r} is {sz} bytes, exceeds "
             f"PRISMPATH_MAX_FLOW_BYTES ({MAX_FLOW_BYTES})")
+    if os.path.basename(path).endswith(RULES_SUFFIX):
+        raise RulesSourceError(
+            f"{os.path.basename(path)} is a rules source, not a flow. A rules source is compiled with "
+            f"`prismpath policy compile` and read back with `prismpath policy render`")
     with open(path, encoding="utf-8") as file_handle:
         return parse(file_handle.read())
 
@@ -177,6 +206,6 @@ def reachable(graph) -> set:
         if cur in seen or cur not in graph.nodes:
             continue
         seen.add(cur)
-        for target, _cond in graph.nodes[cur].edges:
-            stack.append(target)
+        for edge_node, _cond in graph.nodes[cur].edges:
+            stack.append(edge_node)
     return seen

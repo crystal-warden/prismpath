@@ -253,15 +253,23 @@ def python_chain(work: Path, report: dict) -> dict:
     except quantizer.InputRefused as refusal:
         report["refused"] = {"field": refusal.field, "reason": refusal.reason}
     require(report["refused"] == {"field": "temp", "reason": "wrong_type"}, "the boundary refuses a numeric string (Python)", str(report["refused"]))
+    # `swap pack` seals a policy.ppt envelope (L1). The Rust crate's `verify_pack` reads the older ppt-pack/1 form
+    # until its host reads envelopes, so its check gets the same image signed in the older form, which hosts still
+    # read (L3)
+    older = work / "perimeter.older.ppt"
+    older.write_bytes(image)
+    policy_pack.build_pack(str(older), dict(item.split(":") for item in fields.split(",")), 1, "env1",
+                           str(work / "keys" / "authority.key"), str(work / "keys" / "authority.pub"))
     return {"flow": FLOW, "readings": READINGS, "accepted": accepted_readings, "refused": REFUSED_READING,
-            "ppt": str(work / "perimeter.ppt"), "pub": str(work / "keys" / "authority.pub")}
+            "ppt": str(older), "pub": str(work / "keys" / "authority.pub")}
 
 
 def mission_control_chain(work: Path, report: dict) -> None:
     port = "9931"
     state_dir = work / "console-state"
     env = dict(os.environ, MC_PROJ=str(work), MC_PORT=port, MC_SCAN=str(work / "status.json"), MC_AUDIT=str(work / "console_audit.log"), MC_STATE_DIR=str(state_dir), LLM_BASE="http://127.0.0.1:9/v1")
-    server = subprocess.Popen([sys.executable, "-m", "prismpath.mission_control"], env=env, cwd=str(work), stdout=open(work / "console.log", "w"), stderr=subprocess.STDOUT)
+    (work / "console.log").unlink(missing_ok=True)   # a log left by an earlier run may be world readable
+    server = subprocess.Popen([sys.executable, "-m", "prismpath.mission_control"], env=env, cwd=str(work), stdout=os.fdopen(os.open(work / "console.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w"), stderr=subprocess.STDOUT)
     session = {}
 
     def post(path, payload):

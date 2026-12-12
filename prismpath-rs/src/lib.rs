@@ -18,7 +18,11 @@ pub mod engine;
 pub mod field_definitions;
 pub mod level_m;
 pub mod parser;
+pub mod partial;
 pub mod reach;
+pub mod reading;
+pub mod unicode;
+mod unicode_tables;
 pub mod value;
 
 #[cfg(feature = "durable")]
@@ -36,6 +40,9 @@ pub mod compose;
 #[cfg(feature = "durable")]
 pub mod crypto_agility;
 
+#[cfg(feature = "guard")]
+pub mod guard;
+
 pub use condition::{
     check_predicate, error_expr, event_name, is_catchall, is_deterministic, is_error, is_event,
     is_semantic, py_trim, py_truthy, eval_condition,
@@ -48,7 +55,7 @@ pub use engine::{
 };
 pub use contract::{derive_contract, ContractError};
 pub use level_m::{capability_report, flow_level_m, is_level_m, level_m_atoms, LevelMAtom, NonMemberEdge};
-pub use parser::{parse, parse_checked, parse_with_limits, Graph, Limits, Node};
+pub use parser::{parse, parse_checked, parse_file, parse_named, parse_with_limits, Graph, Limits, Node, RULES_SUFFIX};
 pub use field_definitions::{accept_canonical, canonical_value, CanonicalRefusal, DefinedKind, FieldDefinition, Rounding};
 pub use reach::check_reach;
 pub use value::{PredicateError, Value, V, CMP_DEPTH, MAX_DEPTH};

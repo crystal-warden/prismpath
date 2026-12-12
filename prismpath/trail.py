@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Crystal Warden Supply Chain Labs LLC
 """trail: the operator's read side of the receipts. Summarise an append only audit log (the JSONL
-`prismpath.audit_log` writes: decisions, swaps, attestations) over a window, in cause code terms, and
+`prismpath.ledgers.audit_log` writes: decisions, swaps, attestations) over a window, in cause code terms, and
 say whether the log's Merkle root still verifies. What decisions have been shifting, and why, is the
 input to "should the policy change today"; the assessor uses the same verb after the fact.
 
@@ -43,7 +43,7 @@ from prismpath.ledgers import audit_log
 from prismpath.ledgers import root_statement
 from prismpath.kernel import causes
 
-def _parse_since(text: Optional[str]) -> Optional[float]:
+def parse_since(text: Optional[str]) -> Optional[float]:
     if not text:
         return None
     normalized = text.replace("Z", "+00:00")
@@ -98,7 +98,7 @@ def run(path: str, since: Optional[str] = None, last: Optional[int] = None,
     evidence readers build it from a bounded snapshot), and `path` only names it."""
     log = log if log is not None else audit_log.AuditLog(path, statements_path=statements_path)
     events = list(log.events)
-    t0 = _parse_since(since)
+    t0 = parse_since(since)
     if t0 is not None:
         events = [ev for ev in events if audit_log.event_seconds(ev) >= t0]
     if last:
@@ -329,7 +329,7 @@ def add_parser(subparsers) -> None:
                                             "swaps and attestations, whether the Merkle root verifies, and whether "
                                             "its signed roots do; or check a receipt bundle offline (--verify-bundle)")
     parser.add_argument("audit_log", nargs="?", default=None,
-                        help="an append only JSONL written by prismpath.audit_log (decisions, swaps, attestations); "
+                        help="an append only JSONL written by prismpath.ledgers.audit_log (decisions, swaps, attestations); "
                              "not given with --verify-bundle")
     parser.add_argument("--since", default=None, help="ISO 8601 lower bound on event time (UTC if no zone)")
     parser.add_argument("--last", type=int, default=None, help="only the most recent N events")
@@ -356,3 +356,6 @@ def add_parser(subparsers) -> None:
                              "--statements --out DIR` stamped, and that its OpenTimestamps proof verifies")
     parser.add_argument("--label", default="v1", help="the anchor label (default v1), with --anchor-dir")
     parser.set_defaults(func=trail_cmd)
+
+# The old private names stay importable. Patching one of them does not reach this module's own readers.
+_parse_since = parse_since

@@ -53,18 +53,46 @@ vulnerability we want to hear about **at highest priority**:
    posture: the swap gate authenticates *what runs*, and session/operator auth stays the deployer's
    responsibility.
 
+10. **Governed agent bypass.** Under `prismpath agent run` or the agent hook, a sandbox escape, a
+    shell command or file change the policy refuses that still takes effect, or a hook answer that
+    is not the decision of the kernel.
+11. **Gateway and egress bypass.** A request that reaches the resource behind the gateway, the MCP
+    proxy or the egress gate without a decision and a receipt, or one the policy refuses that is
+    forwarded.
+12. **Distribution bypass.** An envelope or release a PEP accepts against its rules: an unsigned or
+    wrongly signed release, a replayed or rolled back sequence, or a widening taken without the
+    owner's statement.
+13. **Receipt forgery.** A receipt, journal, outcome line or Gemara export that verifies after it was
+    forged, rewritten or cut, within what the signature covers.
+14. **Outside witness bypass.** A witness (`prismpath witness serve`, `prismpath/ledgers/witness.py`) that
+    cosigns a root which does not extend the last root it cosigned for that signer, log and run. A run that
+    `prismpath agent verify`, `prismpath gateway verify`, `prismpath agent doctor` or the Gemara export counts as
+    witnessed under the pinned witness key when the witness never cosigned its current root. A cut or a fork made
+    after the witness saw a root that these readers do not report.
+
 ## Scope · what does not count
 
-- **Malicious or compromised workers.** Workers (including CLI workers) are arbitrary code you
-  chose to run; the trust boundary is documented in AUTHORING §3 and GETTING_STARTED. The
-  sandbox claim covers the *routing* layer only.
+- **What the outside witness does not see.** A cosign request the witness refuses leaves no record at the
+  witness, which keeps only what it cosigned. A run that is deleted whole is not shown, since the witness answers
+  for one run name at a time and lists none. Only the reader's own copy of the witness key counts, and a key taken
+  from the run's home or directory proves nothing, so `prismpath agent doctor`, which reads the key the home pins,
+  checks the home's setup and is not a reader's proof. A return of the whole run directory to an earlier seal the
+  witness also cosigned shows only when the reader asks the witness with `verify --ask-witness`.
+
+- **Malicious or compromised workers in the flow engine.** Flow workers (including CLI workers) are arbitrary
+  code you chose to run; the trust boundary is documented in AUTHORING §3 and GETTING_STARTED. The
+  flow engine's sandbox claim covers the *routing* layer only. A worker is code you chose to run, and PrismPath proves
+  the routing and governs the worker through the agent, the gateway or a code node's sandbox. A worker governed by the agent, gateway or
+  distribution machinery is in scope under items 10 to 13.
 - **Resource exhaustion via authored flows you control** (e.g. `max_steps`-bound loops in your
   own document): that's an authoring lint concern, not a vulnerability.
 - **The git Flow-Ledger *without external anchoring* against an adversary with filesystem
-  access**: an unanchored ledger's tamper evidence is explicitly scoped to *accident*. Once
+  access**: an unanchored ledger detects accident, and anchoring it detects a writer. Once
   anchored via OpenTimestamps / RFC-3161 (`ledger_ots.py`, shipped), this exclusion no longer
   applies; see in-scope item 8.
-- Findings requiring a hostile local user on the operator's own machine.
+- Findings in the flow engine requiring a hostile local user on the operator's own machine, when both the user
+  and what they reach are outside PrismPath. A local user or process that reaches a governed resource, such as a run
+  record, an agent home or a ledger, is in scope, and so is a misbehaving worker on that machine.
 
 ## Hardening notes for deployers
 

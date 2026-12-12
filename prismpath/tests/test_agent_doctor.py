@@ -78,10 +78,12 @@ def _hook_command(data, event="PreToolUse"):
 
 def test_a_fresh_init_reports_everything_ok(setup):
     report = _report(setup)
-    assert report["ok"] and report["counts"] == {"ok": len(report["checks"]), "warn": 0, "fail": 0}
-    assert set(_by(report)) == {"config-dir", "key-files", "authority-key", "instance-key", "policy", "hook-PreToolUse",
-                                "hook-SessionEnd", "hook-dry-run", "runs", "disk"}
-    assert all(r["fix"] is None for r in report["checks"])
+    rows = [r for r in report["checks"] if r["check"] != "shell-confinement"]   # a warning off Linux, where nothing is confined
+    assert report["ok"] and all(r["status"] == "ok" for r in rows)
+    assert set(_by(report)) == {"config-dir", "key-files", "authority-key", "instance-key", "policy", "policy-control",
+                                "hook-PreToolUse", "hook-SessionEnd", "hook-PostToolUse", "hook-PostToolUseFailure", "hook-dry-run", "runs", "disk",
+                                "hook-errors", "shell-confinement"}
+    assert all(r["fix"] is None for r in rows)
 
 
 @pytest.mark.parametrize("starter", ["strict", "default", "review"])
@@ -113,7 +115,9 @@ def test_the_cli_exits_0_when_nothing_fails_and_prints_a_line_per_check(setup):
     text = done.stdout.decode()
     # the budget is the real 150 ms here, so the dry run may warn on a slow machine, which still exits 0
     assert done.returncode == 0, text + done.stderr.decode()
-    assert text.count("\n") == 11 and "0 fail" in text
+    # one line per check plus the summary; a WARN adds an indented fix line under its check, which is not a check
+    checks = [line for line in text.splitlines() if line.startswith(("OK ", "WARN ", "FAIL "))]
+    assert len(checks) == 15 and text.splitlines()[-1].endswith("0 fail"), text
     assert "budget" in text and "150 ms" in text
 
 
@@ -152,7 +156,9 @@ def test_an_instance_key_that_does_not_match_fails(setup):
 
 def test_an_edited_attestation_fails(setup):
     path = setup["agent"] / commands.ATTESTATION_FILE
-    path.write_bytes(path.read_bytes().replace(b'"sig":"', b'"sig":"00', 1))
+    sealed = bytearray(path.read_bytes())
+    sealed[6 + 32] ^= 1                             # one bit of the first signature in the sealed envelope
+    path.write_bytes(bytes(sealed))
     rows = _by(_report(setup))
     row = rows["policy"]
     assert row["status"] == "fail" and "attestation" in row["detail"] and row["fix"] == "prismpath agent init"
@@ -162,7 +168,10 @@ def test_an_edited_attestation_fails(setup):
 def test_an_older_shipped_image_warns_and_names_it(setup):
     # record an attested policy that is not the shipped one, with the older image's hash as its name
     from prismpath.agent import doctor as d
-    image = (setup["agent"] / commands.POLICY_FILE).read_bytes() + b"\n"
+    from prismpath.kernel import canon2
+    doc = canon2.loads((setup["agent"] / commands.POLICY_FILE).read_bytes())
+    doc["rules"].append(doc["rules"][0])            # the first rule again, last: it decides nothing new
+    image = canon2.dumps(doc)
     (setup["agent"] / commands.POLICY_FILE).write_bytes(image)
     (setup["agent"] / commands.ATTESTATION_FILE).write_bytes(commands._attestation(setup["agent"], image))
     row = _only_problem(_report(setup), "policy", "warn")
@@ -170,7 +179,10 @@ def test_an_older_shipped_image_warns_and_names_it(setup):
     older = commands._sha256_hex(image)[:16]
     d.OLDER_IMAGES[older] = ("review", "the test's older image")
     try:
-        row = _only_problem(_report(setup), "policy", "warn")
+        report = _report(setup)
+        row = _by(report)["policy"]
+        assert row["status"] == "warn"
+        assert _by(report)["policy-control"]["status"] == "warn"      # an older image also lacks the control rule
     finally:
         del d.OLDER_IMAGES[older]
     assert "older shipped image, the test's older image" in row["detail"]
@@ -205,11 +217,11 @@ def test_a_hook_command_without_exit_2_fails(setup):
 
 @pytest.mark.skipif(os.name == "nt", reason="the hook command is a POSIX shell line")
 def test_an_interpreter_that_does_not_exist_fails_and_the_dry_run_is_not_run(setup):
-    def point(data):
+    def swap_interpreter(data):
         for event in doctor.EVENTS:
             hook = data["hooks"][event][0]["hooks"][0]
             hook["command"] = hook["command"].replace(sys.executable, "/nonexistent/python")
-    _edit_settings(setup, point)
+    _edit_settings(setup, swap_interpreter)
     rows = _by(_report(setup))
     assert rows["hook-PreToolUse"]["status"] == "fail" and "/nonexistent/python" in rows["hook-PreToolUse"]["detail"]
     assert rows["hook-dry-run"]["status"] == "fail" and "not run" in rows["hook-dry-run"]["detail"]
@@ -221,10 +233,10 @@ def test_an_interpreter_that_cannot_import_prismpath_fails(setup, tmp_path):
     broken.write_text("#!/bin/sh\necho 'ModuleNotFoundError: No module named prismpath' >&2\nexit 1\n")
     broken.chmod(0o755)
 
-    def point(data):
+    def swap_interpreter(data):
         hook = _hook_command(data)
         hook["command"] = hook["command"].replace(sys.executable, str(broken))
-    _edit_settings(setup, point)
+    _edit_settings(setup, swap_interpreter)
     row = _by(_report(setup))["hook-PreToolUse"]
     assert row["status"] == "fail" and "cannot import prismpath" in row["detail"]
 
@@ -258,6 +270,7 @@ def test_an_open_run_older_than_a_day_warns_and_a_fresh_one_does_not(setup):
 
 def test_a_sealed_run_verifies_and_a_tampered_one_fails(setup):
     run = _make_run(setup)
+    assert _cli(setup["home"], "agent", "verify").returncode in (0, 2)     # 2 when this verify sealed the run now
     assert _cli(setup["home"], "agent", "verify").returncode == 0
     assert _by(_report(setup))["runs"]["status"] == "ok"
     target = run / "receipts.jsonl"
@@ -317,3 +330,63 @@ def test_the_text_output_puts_the_fix_under_each_problem(setup):
     assert doctor.doctor(setup["project"], False, SLOW, out=out) == 1
     text = out.getvalue()
     assert "FAIL  key-files:" in text and f"      fix: chmod 600 {setup['agent'] / 'instance.key'}" in text
+
+
+# ------------------------------------------------------------------------------ the pinned witness
+@pytest.fixture()
+def witnessed(setup):
+    """The setup's home pinning and naming a witness served on loopback for its instance key, and keeping its generation."""
+    import threading
+    from prismpath.ledgers import witness_service
+    made = witness_service.init(setup["home"] / "witness-home", [(setup["agent"] / "instance.pub").read_bytes()], None,
+                                [(setup["agent"] / "authority.pub").read_bytes()])
+    witness_home = Path(made["home"])
+    server = witness_service.serve(witness_home, ("127.0.0.1", 0))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    (setup["agent"] / witness_service.PIN).write_bytes((witness_home / witness_service.PUB).read_bytes())
+    (setup["agent"] / witness_service.URL).write_text(f"http://127.0.0.1:{server.server_address[1]}\n")
+    done = _cli(setup["home"], "agent", "init", "--project", str(setup["project"]), "--yes")     # the home reports itself
+    assert done.returncode == 0, done.stderr
+    yield setup
+    server.shutdown()
+    server.server_close()
+    thread.join()
+
+
+def _cosignatures(run: Path):
+    from prismpath.ledgers import witness
+    path = Path(witness.witness_path_for(str(run / "receipts.roots.jsonl")))
+    return witness.read(str(path))[0] if path.exists() else []
+
+
+def test_the_doctor_counts_a_run_the_pinned_witness_cosigned(witnessed):
+    run = _make_run(witnessed)
+    assert _cli(witnessed["home"], "agent", "verify").returncode in (0, 2)      # the seal asks the witness
+    assert len(_cosignatures(run)) == 1
+    row = _by(_report(witnessed))["runs"]
+    assert row["status"] == "ok" and row["witnessed"] == 1 and "1 witnessed by the pinned witness" in row["detail"]
+
+
+def test_the_doctor_fails_a_sealed_run_the_pinned_witness_did_not_cosign(witnessed):
+    from prismpath.ledgers import witness
+    run = _make_run(witnessed)
+    assert _cli(witnessed["home"], "agent", "verify").returncode in (0, 2)
+    Path(witness.witness_path_for(str(run / "receipts.roots.jsonl"))).unlink()
+    assert _cli(witnessed["home"], "agent", "verify").returncode == 1          # verify refuses it
+    row = _only_problem(_report(witnessed), "runs", "fail")
+    assert "s1" in row["detail"] and "pinned witness reads it unwitnessed" in row["detail"]
+    assert "no cosigned roots file" in row["detail"] and row["fix"] == "prismpath agent verify"
+
+
+def _witness_state(setup):
+    return {path: path.read_bytes() for path in sorted((setup["home"] / "witness-home").rglob("*")) if path.is_file()}
+
+
+def test_the_doctor_never_asks_the_witness_about_an_open_run(witnessed):
+    run = _make_run(witnessed)
+    before = _witness_state(witnessed)
+    row = _by(_report(witnessed))["runs"]
+    assert row["status"] == "ok" and "1 still open" in row["detail"] and row["witnessed"] == 0
+    assert _cosignatures(run) == [] and not (run / "run.json").exists()
+    assert _witness_state(witnessed) == before          # the witness was asked nothing about the copy

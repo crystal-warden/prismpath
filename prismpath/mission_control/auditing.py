@@ -74,6 +74,7 @@ class RawReq(_LogBody):
 class RunPins(_Body):
     authority: Optional[str] = Field(None, description="The authority public key file under the roots.")
     instance: Optional[str] = Field(None, description="The instance public key file under the roots.")
+    witness: Optional[str] = Field(None, description="The outside witness public key file under the roots.")
 
 
 class RunReq(_Body):
@@ -105,7 +106,7 @@ class AnchorReq(_Body):
 
 
 # --------------------------------------------------------------------------- helpers
-def _refusal(refused: evidence.EvidenceRefused) -> JSONResponse:
+def refusal(refused: evidence.EvidenceRefused) -> JSONResponse:
     status = STATUS_OF.get(refused.reason, 400)
     return JSONResponse(status_code=status, content={"error": {"code": status, "message": str(refused),
                                                                "reason": refused.reason}})
@@ -139,7 +140,7 @@ def _read(call):
     try:
         return call()
     except evidence.EvidenceRefused as refused:
-        return _refusal(refused)
+        return refusal(refused)
 
 
 # --------------------------------------------------------------------------- endpoints
@@ -192,7 +193,8 @@ def raw(req: RawReq):
 @router.post("/run")
 def run(req: RunReq):
     """An evidence run verified by `core_evidence.verify`; a run that does not verify is status `invalid`."""
-    pins = {role: path for role, path in (("authority", req.pins.authority), ("instance", req.pins.instance)) if path}
+    pins = {role: path for role, path in (
+        ("authority", req.pins.authority), ("instance", req.pins.instance), ("witness", req.pins.witness)) if path}
     return _read(lambda: evidence.run_report(req.path, pins=pins, sample=req.sample, seed=req.seed))
 
 
@@ -232,3 +234,6 @@ def anchor(req: AnchorReq):
 def cause_registry():
     """The cause registry in code order with its hash: what the page decodes a cause from."""
     return causes_view.registry()
+
+# The old private names stay importable. Patching one of them does not reach this module's own readers.
+_refusal = refusal

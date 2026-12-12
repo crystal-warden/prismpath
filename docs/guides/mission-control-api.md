@@ -71,7 +71,7 @@ and a test fails when they differ from the app. **Both** means the route is moun
 | POST | `/api/v1/inspect/validate` | both | Does the flow compile? The fast, model free check: static analysis plus the cross flow `@spawn` composition checks, exactly what `prismpath validate` runs |
 | GET | `/api/v1/prove/audit` | both | The console verifies its own append-only audit log (tamper-evidence, self-checked), and says whether the log is signed: `valid` is the Merkle check, `signing` the root statements beside it |
 | POST | `/api/v1/prove/level-m` | both | Does the flow's deterministic tier compile to a hardware match-action table (SPEC §7, Level M)? Returns membership plus the offending edges when it does not |
-| POST | `/api/v1/prove/reach` | both | Bounded reachability for each target node under an optional assumption |
+| POST | `/api/v1/prove/reach` | both | Bounded reachability for each node asked about under an optional assumption |
 
 ### Operating (the operator)
 
@@ -172,6 +172,14 @@ A sprint that runs `flows/sprint_loop.md` (`SPRINT_FLOW=1`) is refused, with the
 flow manifest under the `PRISMPATH_AUTHORITY_PUB` keys. `/sprint/start` accepts `{unbuffered: bool =
 true}` (the `-u` launch toggle, where `false` batches) beside the usual sprint config.
 
+### Authoring warnings
+
+`/api/v1/inspect/validate` and `/api/v1/inspect/lint` return the authoring warnings of `prismpath validate`
+under `authoring`, apart from `findings`. Each is `{severity, code, node, line, message}`. A front matter key
+nothing reads and prose that starts with `->` are warnings. A rules source named as a flow is not refused with
+an error status. The response is `ok: false` with a `rules-source` error that points at `prismpath policy compile`,
+followed by the warnings or problems that command gives the text, with their lines.
+
 ### Reading and writing files
 
 `GET /api/v1/files`, `GET /api/v1/file?path=` and `POST /api/v1/file {path, content}` are the authoring
@@ -186,10 +194,32 @@ file above all), or a file whose bytes hold a PEM or DER private key. A refusal 
 audited, so neither is a refused read. The `/evidence` readers refuse the same material under the
 evidence roots, with the same reasons.
 
+### The decision on a console action
+
+Every route that changes something is decided by the decision core before it acts, the way the gateway decides a
+request. The action is read into a reading of the action's name and the interface that asked, the console's policy
+decides the reading through the governor (`prismpath/onion/governor.py`), and the receipt of that decision is
+appended to the console's own run before the intent is written. The intent then names the receipt by its run, its
+index and the sha256 of the reading. The run lives in `console_runs` beside the audit log, one run for each console
+process and policy image, and each receipt names the sha256 of the image and of the reading it decided. A read only
+route changes nothing and is not decided.
+
+The policy is the starter image the package ships in `prismpath/mission_control/console_policy/`, the readable
+source `console.rules.md` and the compiled image `console.core.json`. It allows each action from the interface that
+offers it and refuses everything else with `route:no-matching-edge`. An action the policy does not know is outside
+its reading domain and is refused with `policy:out-of-domain`. The console holds no keys and follows no stream, so
+the image is the one the installed package carries.
+
+A refusal, an escalation, a policy that does not load, a run that does not open and a receipt that is not durable
+all answer 403 and the effect does not run. The console's log holds one event for it under the action's name with
+`.refused` appended, naming the decision, its cause, the receipt when one was written and the failure when there was
+one. An escalation is refused because the operator who asked is the person it would ask.
+
 ### The console's own audit log
 
 Every route that changes something (the sprint controls, `/queue/decide`, `/queue/event`, `/author/scaffold`,
-`POST /file` and `/quality/lock`) writes an audit event to the console's log before it acts and a second event after,
+`POST /file` and `/quality/lock`) is decided and receipted as above, then writes an audit event to the console's log
+before it acts and a second event after,
 under the action's name with `.result` appended, naming the first by its index and Merkle leaf, with
 `ok`, `outcome` and what the effect produced (a pid, a file's sha256). A `file.edit` event carries the
 path, whether it is a flow or a fixture, the flow's `name`, and the sha256 of the file before and of
@@ -208,14 +238,40 @@ deployment's own log, so it is the operator's `prismpath swap attest`, not a con
 
 ## The session
 
-A launch mints one random token, its **session**. The server writes it 0600 to
-`mission_control-<port>.session` in the state directory, writes it into the page it serves, and removes
-the file when it stops. Every request under `/api/v1` carries it in `X-PrismPath-Session`, compared in
-constant time, and a request without it is a 403. The URL a launch prints has no token in it. The token
-is never written to the audit log. What the log names is the session's fingerprint, the first sixteen hex
-digits of the sha256 of the token, inside the actor `console/<interface>/<fingerprint>`, so two launches
-can be told apart and a token cannot be recovered from the log. A new launch is a new session, and the
-old token stops working.
+A launch mints one random token, its **session**, and one random **launch code**. The server writes the
+token 0600 to `mission_control-<port>.session` in the state directory and removes the file when it stops.
+The launch prints two ways in. The first is a path to open, `file:///<state dir>/mission-control-<port>.html`,
+a page only the console's user can read (0600 in the 0700 state directory) that sends the browser on to the
+launch URL. The second is the URL itself, `http://127.0.0.1:<port>/#code=<code>`, for pasting into a browser
+that is already open. On a shared machine open the file or paste the URL, and never pass the URL to a
+browser or to `xdg-open` as an argument: a command line is readable by every account through `/proc`, and a
+local process was measured taking the code from a browser's arguments within 17 milliseconds, before the
+owner's page had loaded. The file's path is not a credential. The console removes the file when the code is
+used and when it stops. The code is not the token. It is good once and
+for 120 seconds after the launch. Every request under `/api/v1` carries a session token in
+`X-PrismPath-Session`, compared in constant time, and a request without one is a 403. The token is never
+written to the audit log. What the log names is the session's fingerprint, the first sixteen hex digits of
+the sha256 of the token, inside the actor `console/<interface>/<fingerprint>`, so two launches can be told
+apart and a token cannot be recovered from the log. A new launch is a new session, and the old token
+stops working.
+
+How a browser gets a token. The code sits in the URL fragment, which a browser never sends to a server or
+in a `Referer`. The page reads it, removes it from the address bar with `history.replaceState`, and posts
+it to `POST /session/exchange` with `{"code": "..."}`. The first correct use answers
+`{"token": "<token for this tab>"}`. A wrong code, a used code and an expired code are refused alike with a
+403. A body over 512 bytes or nested too deeply is a 400. A refused guess does not spend the code. The page keeps the token in `sessionStorage`, which belongs
+to one scheme, host and port, so a second console on another port never shares or replaces it, and sends
+it in the header. There is no cookie, because a cookie goes to every port on `127.0.0.1`. Each tab token has its own
+fingerprint, and the audit log names it as the actor of that tab's actions, so a page and a script are
+different actors. The console prints a line and writes a `session.code.exchanged` audit event when the code is
+used. The right code presented a second time means two parties held it. The console drops every tab token,
+prints a warning and writes a `session.code.replayed` event, and the caller gets the usual 403. The page
+tells its reader that if they did not open the console just now they should stop it. A reload keeps
+the tab's token. A new tab needs a new launch. A page opened without a code and without a kept token says
+to open the console from the printed URL.
+
+A script on the same machine reads the token from the owner only file and sends it in the header. It
+needs no `Origin`.
 
 ## Security posture
 
@@ -229,21 +285,29 @@ status 403, any request that fails one of these checks.
    or `[::1]:<port>`. A foreign `Host` is refused on every route, the page included, which is what
    defeats DNS rebinding. It also means a reverse proxy in front of the console is refused, on purpose.
 2. An `Origin` header, when the request has one, is that same origin. A form or a fetch from another
-   site is refused before it reaches a route, even when it carries the token.
-3. Every request under `/api/v1` carries `X-PrismPath-Session` equal to this launch's session token,
-   compared in constant time. The token is minted at random on every launch. The page gets it in a
-   `<meta name="prismpath-session">` tag written into `index.html` as the page is served (the file
-   on disk never holds one), and a script on the same machine reads it from
-   `mission_control-<port>.session` in the state directory, a file only the console's user can read,
-   which the console removes when it stops. The URL the launch prints has no token in it.
+   site is refused before it reaches a route, even when it carries the token. A request with no `Origin`
+   (a script) is allowed, since only the header authorises it and a page on another origin cannot send
+   that header without a CORS preflight, which the console never answers: it sends no
+   `Access-Control-Allow-*` header on any route. The code exchange must carry the console's own `Origin`.
+3. Every request under `/api/v1` carries `X-PrismPath-Session` equal to this launch's token or to a tab
+   token the exchange issued, compared in constant time. The event stream is read with `fetch` so it can
+   send the header. See "The session" for how the page gets its token.
 
 Every response carries `Content-Security-Policy: default-src 'self'; img-src 'self' data:;
 connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`,
 `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and `X-Frame-Options: DENY`, and
-the page and the API answer with `Cache-Control: no-store`, since the page holds the token. A script
-on the page can read the token, which the policy makes safe by running only the console's own
-scripts. What the guard does not stop is another account on the same machine that can reach the port
-and fetch the page, so on a shared machine the console is for its own user's session only.
+the page, the exchange and the API answer with `Cache-Control: no-store`.
+
+What is left. A script on the page can read the tab token from `sessionStorage`, so the content security
+policy, which runs only the console's own scripts, is the defence. The printed code is visible in terminal
+scrollback, and a browser keeps the full launch URL in its history on disk and, with sync on, off the
+machine, however it was opened. It is useless once used or 120 seconds after the launch. A theft that
+wins the race is not silent: the owner's own page presents the code a moment later, which drops the stolen
+session and prints the warning. Another process on the machine that fetches the page or any other route
+learns neither the code nor a token. A process that runs as the console's user can read the token file and
+the launch file. Another account that can read the console's terminal output within the first two minutes
+can race the owner for the code. If that is a concern, start the console with its output going to a file
+only the owner can read.
 
 The console has two postures. The full posture is the default on loopback. `--read-only` (or
 `MC_READ_ONLY=1`) mounts no route marked `write`, the sprint controls, the queue decision, the file

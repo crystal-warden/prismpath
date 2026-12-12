@@ -68,10 +68,17 @@ def test_a_good_run_verifies_with_every_receipt_replayed(produced):
     assert summary["disagree"] == 0 and summary["excluded"] == len(manifest["excluded"])
 
 
-def test_unpinned_keys_verify_as_signed_unpinned(produced):
+def test_unpinned_keys_are_an_escape_hatch(produced, monkeypatch):
+    """Without both keys pinned every check runs and a production build refuses the pass with dist:hatch-refused
+    (spec-policy-distribution.md, D1). Only a dev build reports signed-unpinned."""
     base, _manifest = produced
-    assert core_evidence.verify(base / "run", sample=5)["root_statement"] == "signed-unpinned"
     one_pin = {"pin_authority": _pins(produced)["pin_authority"]}
+    for pins in ({}, one_pin):
+        with pytest.raises(core_evidence.Bad, match="dist:hatch-refused"):
+            core_evidence.verify(base / "run", sample=5, **pins)
+    from prismpath.distribution import devbuild
+    monkeypatch.setattr(devbuild, "is_dev_build", lambda package_dir=None: True)
+    assert core_evidence.verify(base / "run", sample=5)["root_statement"] == "signed-unpinned"
     assert core_evidence.verify(base / "run", sample=5, **one_pin)["root_statement"] == "signed-unpinned"
 
 
@@ -169,6 +176,48 @@ def test_a_tampered_image_attestation_is_refused(produced, tmp_path):
     path = copy / "images.jsonl"
     path.write_bytes(_flip_signature(path.read_bytes()))
     with pytest.raises(core_evidence.Bad, match="images.jsonl is not the file run.json names"):
+        core_evidence.verify(copy, sample=5)
+
+
+def _sign_root_statement(produced, copy, **change):
+    """The run's root statement written again with `change` applied and signed with the run's instance key, so
+    its own signature, its key and its binding of run.json all hold and only a check of its claims can refuse."""
+    base, _manifest = produced
+    statement = canon2.loads((copy / "receipts.roots.jsonl").read_bytes().rstrip(b"\n"))
+    statement.update(change)
+    instance = root_statement.InstanceKey.load(str(base / "keys" / "instance.key"))
+    statement["sig"] = instance.sign(core_evidence.root_signed_bytes(statement)).hex()
+    (copy / "receipts.roots.jsonl").write_bytes(canon2.dumps(statement) + b"\n")
+
+
+def test_an_image_signature_that_does_not_verify_is_refused_with_every_hash_consistent(produced, tmp_path):
+    """A release case's attestation with one signature digit changed, images.jsonl named again by run.json and the
+    root statement signed again over that run.json: no file hash or body signature is left to refuse it, so only
+    the check of the image signature under the authority key can."""
+    copy = _copy(produced, tmp_path)
+    path = copy / "images.jsonl"
+    path.write_bytes(_flip_signature(path.read_bytes()))
+    _rewrite_manifest(copy, images_sha256=core_evidence.sha256_hex(path.read_bytes()))
+    _sign_root_statement(produced, copy, policy={"core_run_sha256": core_evidence.sha256_hex(
+        (copy / "run.json").read_bytes().rstrip(b"\n"))})
+    case = core_evidence.read_cases(copy / "cases.jsonl")[0]
+    assert case["basis"] == "release"
+    with pytest.raises(core_evidence.Bad, match=f"case {case['id']}: the image signature does not verify"):
+        core_evidence.verify(copy, sample=5)
+
+
+@pytest.mark.parametrize("change", [
+    pytest.param(lambda leaves, root: {"leaves": leaves + 1}, id="leaf-count"),
+    pytest.param(lambda leaves, root: {"root": core_evidence.sha256_hex(b"another root")}, id="root"),
+])
+def test_a_root_statement_that_disagrees_with_the_receipts_is_refused_though_signed(produced, tmp_path, change):
+    """A root statement that states a leaf count or a root other than the receipts', signed again with the instance
+    key: its own signature verifies, so only the comparison with the receipts' Merkle tree can refuse it."""
+    copy = _copy(produced, tmp_path)
+    leaves = len(_receipts(copy))
+    root = canon2.loads((copy / "receipts.roots.jsonl").read_bytes().rstrip(b"\n"))["root"]
+    _sign_root_statement(produced, copy, **change(leaves, root))
+    with pytest.raises(core_evidence.Bad, match=MERKLE.replace("'", ".")):
         core_evidence.verify(copy, sample=5)
 
 
@@ -316,7 +365,7 @@ def test_the_command_verifies_a_good_run(produced, capsys):
     assert out.startswith(f"prismpath evidence: verified {base / 'run'}: decider python, {manifest['receipts']} receipts")
     assert "root statement signed," in out and "through the reference kernel" in out and " 0 disagree" in out
     code, out, _err = _cli(capsys, base / "run", "--sample", "10")
-    assert code == 0 and "root statement signed-unpinned" in out and "10 replayed" in out, out
+    assert code == 1 and "dist:hatch-refused" in out, out                 # design decision 8: unpinned is exit 1
 
 
 def test_the_command_refuses_a_tampered_run(produced, tmp_path, capsys):
@@ -332,10 +381,12 @@ def test_the_command_refuses_a_tampered_run(produced, tmp_path, capsys):
 
 def test_the_command_json_report(produced, capsys):
     base, manifest = produced
-    code, out, _err = _cli(capsys, base / "run", "--sample", "7", "--json")
+    pins = _pins(produced)
+    code, out, _err = _cli(capsys, base / "run", "--sample", "7", "--json", "--pin-authority", str(pins["pin_authority"]),
+                           "--pin-instance", str(pins["pin_instance"]))
     report = json.loads(out)
     assert code == 0 and report["ok"] is True and report["replayed"] == report["agree"] == 7
-    assert report["root_statement"] == "signed-unpinned" and report["receipts"] == manifest["receipts"]
+    assert report["root_statement"] == "signed" and report["receipts"] == manifest["receipts"]
 
 
 def test_the_command_refuses_its_inputs_with_exit_2(produced, tmp_path, capsys):
@@ -359,7 +410,8 @@ def test_the_verifier_needs_no_numpy(produced):
         "            raise ImportError('numpy is blocked for this test')\n"
         "sys.meta_path.insert(0, Block())\n"
         "from prismpath import cli\n"
-        f"code = cli.main(['evidence', 'verify', {str(base / 'run')!r}, '--sample', 'all'])\n"
+        f"code = cli.main(['evidence', 'verify', {str(base / 'run')!r}, '--sample', 'all', '--pin-authority', "
+        f"{str(_pins(produced)['pin_authority'])!r}, '--pin-instance', {str(_pins(produced)['pin_instance'])!r}])\n"
         "assert 'numpy' not in sys.modules\n"
         "sys.exit(code)\n")
     package_parent = str(Path(prismpath.__file__).resolve().parents[1])

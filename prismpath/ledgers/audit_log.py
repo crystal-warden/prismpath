@@ -7,7 +7,7 @@ a JSONL file, so the console has a chronological record of what happened and who
 *observability* layer.
 
 Each event is committed as a Merkle leaf (sha256 of its canonical form) using the repo's own Merkle
-primitive (`prismpath.ledger_ots`), so `current_root()` is a real root that changes if any past event is
+primitive (`prismpath.ledgers.ledger_ots`), so `current_root()` is a real root that changes if any past event is
 altered, `prove(i)` yields a real inclusion proof, and `verify()` checks it. Anchor `current_root()` with
 `ledger_ots` (OTS / Bitcoin) to make the trail externally tamper-evident over time. The interface is
 unchanged from the earlier stub, so Mission Control and the guard ledger consume it as-is.
@@ -252,7 +252,11 @@ class AuditLog:
         with self._lock:
             on_disk = []
             with open(self.path, encoding="utf-8", newline="") as log_file:
-                for line in log_file.read().split("\n"):
+                try:
+                    text = log_file.read()
+                except UnicodeDecodeError:
+                    return False        # a file that is not UTF-8 is not the events in memory
+                for line in text.split("\n"):
                     if not line.strip():
                         continue
                     try:

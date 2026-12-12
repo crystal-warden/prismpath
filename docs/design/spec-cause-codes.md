@@ -60,10 +60,31 @@ escalation after repeated boundary probing at 116. The governed agent population
 replication, evolution, restart, protection and review requests) followed at 117 to 122, in `routing` for
 the same reason, and its refusal of a member's replication or evolution whose target is not its own at
 123. The Claude Code adapter's default policy (`prismpath/agent/policy/agent_default`), which asks the person
-about a call it cannot read where the owner's rules refuse it, added the escalation at 124, and its question about a file-changing shell command inside the project (rm, mv, mkdir, cp) the escalation at 125. The governed agent hook (`prismpath agent hook`), which fails closed, added its refusal of a call it could not decide at 126, and the review starter policy (`prismpath/agent/policy/agent_review`), which asks the person about every change inside the project, its escalation at 127. So the occupied ranges today are `authority` 1 to 10 and 87 to 88, `envelope` 16 to 19, 69 to 86, 89
-to 98, 101 and 103, `routing` 32 to 37, 99 to 100, 102 and 104 to 127, `wire` 48 to 56, and `state` 64 to
+about a call it cannot read where the owner's rules refuse it, added the escalation at 124, and its question about a file-changing shell command inside the project (rm, mv, mkdir, cp) the escalation at 125. The governed agent hook (`prismpath agent hook`), which fails closed, added its refusal of a call it could not decide at 126, and the review starter policy (`prismpath/agent/policy/agent_review`), which asks the person about every change inside the project, its escalation at 127. Every starter policy's refusal of a change to the governed agent's own control files (its settings, its hook scripts, its MCP configuration) took 128, and the refusal of an allowed shell command that cannot be run inside its sandbox, which is never run without one, took 129, and every starter policy's refusal of a connection the sandboxed agent asks its proxy to open to anything but the model's own API took 130, and the refusal of an HTTP request by the gateway in front of a resource (`prismpath gateway`) took 131, and every starter policy's question about a change to a file that reaches the owner's protected zones, or whose reach is not known, took 132, and the session starter policy's two questions that depend on what the session already did (a later change after a protected one, a shell command past the session's budget) took 133 and 134. So the occupied ranges before policy distribution were `authority` 1 to 10 and 87 to 88, `envelope` 16 to 19, 69 to 86, 89
+to 98, 101 and 103, `routing` 32 to 37, 99 to 100, 102 and 104 to 134, `wire` 48 to 56, and `state` 64 to
 68.
-`state` stops at 68; it never reached 79, and 69 upward is envelope, not state. Read a code's class
+
+Policy distribution (`docs/design/spec-policy-distribution.md`, section 18) appended its 25 causes at 135 to 159 in
+the order of that spec's table, each in the class of what it refuses. The refusals of the distribution envelope's
+signature, target, body, sequence, time, revocation, widening, rotation, older forms and escape hatches are `authority`
+at 135 to 147. The envelope, body and list bound and the derived artifact that is not what the enforcement point
+compiles are `envelope` at 148 and 149. The frame binding's refusal is `wire` at 150. The enforcement point's commit
+that names nothing, its incomplete release, its lapsed policy and its lost floor are `state` at 151 to 154. The four
+findings the controller files from state records are `wire` at 155 to 158, under the `fleet:` prefix because the
+controller files them and no enforcement point emits them. The hold at expiry that a `mesh` or `cfs` deployment may
+choose is `state` at 159. The refusal of a policy whose rule names a value outside its field's reading domain,
+which the engineer who installs PrismPath defines (`spec-policy-distribution.md`, section 9.4), took 160 in
+`envelope` beside the other policy refusals. Section 21 of that spec, the action floor, the fallback
+policy and the ceiling an install engineer signs for a target of any kind, appended eight more at 161 to 168. The
+fallback policy deciding, an allow by the action floor, a lost install set and a widened install set are `state` at
+161 to 164. A release or a set above the ceiling is `envelope` at 165, a floor action escalated past its signed rate
+is `routing` at 166, an action floor that is too broad is `envelope` at 167, and an operator's answer bound to no
+open escalation is `authority` at 168. The reconciling rule of that spec (section 9.5) appended one more in `state`
+at 169, for an enforcement point whose runtime did not take a switch of policy. So the occupied ranges today are `authority` 1 to 10, 87 to 88, 135 to 147
+and 168, `envelope` 16 to 19, 69 to 86, 89 to 98, 101, 103, 148 to 149, 160, 165 and 167, `routing` 32 to 37, 99
+to 100, 102, 104 to 134 and 166, `wire` 48 to 56, 150 and 155 to 158, and `state` 64 to 68, 151 to 154, 159,
+161 to 164 and 169.
+The first `state` band stops at 68. It never reached 79, and 69 to 86 is envelope, not state. Read a code's class
 off the `class` column in `prismpath/kernel/causes.py` and never infer it from the number: the next
 append lands after the highest code present, in whatever band that falls, and nothing already
 shipped moves to make room for it.
@@ -92,9 +113,10 @@ A new cause is proposed with a change that does all of the following in one comm
 3. Update the frozen hash and the occupied ranges in the referee, `prismpath/tests/test_causes.py`, and the
    ranges in section 3 above.
 4. Add the cause to `docs/standards/cause-crosswalk.json`, mapped to OWASP Top 10 for Agentic Applications,
-   MITRE ATLAS and CWE ids with a one line rationale, or marked none with the reason. A cause that is an internal
-   routing, state or integrity condition says so and is not forced onto a taxonomy. The referee
-   `prismpath/tests/test_cause_crosswalk.py` fails until this is done.
+   MITRE ATLAS, CWE and NIST SP 800-53 Rev 5 ids with a rationale (and a `does_not_satisfy` for SP 800-53
+   control mappings), or marked none with the reason. A cause that is an internal, routing or state condition
+   says so and is not forced onto a taxonomy. The referee `prismpath/tests/test_cause_crosswalk.py` fails until
+   this is done.
 5. Name the emitter's own refusal string beside the cause where the site keeps one, as section 6.1 does.
 
 ## 5. Mapping to the attentional-depth trigger classes

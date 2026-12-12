@@ -141,7 +141,7 @@ Decided by the owner on 2026-11-16. Reading enforcer state from eBPF (pinned map
 
 The collector is a Rust program built on the existing loader and telemetry code (`prismpath-ebpf`, `prismpath-telemetry-rs`). It is the only component that holds `CAP_BPF`. It reads the enforcer's maps and ring buffer, seals receipts as the existing tools do, and exposes a narrow read only feed (a Unix socket locally, loopback for the console, and the same on a remote enforcer). It accepts no writes and no policy.
 
-The client is one set of plain ES modules served by the console, so it works in any browser, headless on a server, and ships as package data in the wheel and through the export. A desktop shell (Journeyman's Tauri shell) may later host the same client against the same API and attach to the collector's socket for a live local view and the operating system's keychain. It adds no second implementation of the console's logic, and nothing in WP0 to WP8 depends on it.
+The client is one set of plain ES modules served by the console, so it works in any browser, headless on a server, and ships as package data in the wheel and through the export. A desktop shell (a Tauri shell) may later host the same client against the same API and attach to the collector's socket for a live local view and the operating system's keychain. It adds no second implementation of the console's logic, and nothing in WP0 to WP8 depends on it.
 
 ### 3.2 One ASGI app, three interfaces, two postures
 
@@ -153,7 +153,7 @@ The server's verdicts (`trail.run`, `verify_receipt_bundle`, `core_evidence.veri
 
 ### 3.4 Authoring changes reach policy images only through the signed path
 
-The console edits flow documents and fixtures, nothing else. It never compiles, packs, signs or swaps. The path from a change to a running policy is the one the guides give. The owner edits and tests, the change is a diff under version control, the engineer packs and signs with the authority key off the console, the operator swaps and attests, and the assessor reads the receipt that names the flow hash. The console's part is to make each step visible. A1 records the flow's sha256 before and after every save, A5 shows whether a signed manifest and a live attestation match the saved text, and U6 closes the loop from the receipt side. The authority key never touches the console and `check_separation` (`root_statement.py:185`) keeps the instance key from standing in for it.
+The console edits flow documents and fixtures, nothing else. It never compiles, packs, signs or swaps. The path from a change to a running policy is the one the guides give. The owner edits and tests, the change is a diff under version control, the engineer packs and signs with the authority key off the console, the operator swaps and attests, and the assessor reads the receipt that names the flow hash. The console's part is to make each step visible. A1 records the flow's sha256 before and after every save, A5 shows whether a signed manifest and a live attestation match the saved text, and U6 closes the loop from the receipt side. The console holds no authority key and never signs, packs or swaps a policy. Hosts that load an instance key call `check_separation` in `root_statement.py` and refuse one that is also an authority key. The console's own audit log reads its instance key from the environment and does not make that check.
 
 ### 3.5 What is proven, tested and designed
 

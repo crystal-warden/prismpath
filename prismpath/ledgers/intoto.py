@@ -8,17 +8,21 @@ An exported envelope has `payloadType` `application/vnd.in-toto+json`, a base64-
 digest and whose `predicate` (`https://prismpath.dev/attestations/core-run/v1`) carries the sealed root
 statement fields alongside the manifest's image and key digests, and an Ed25519 signature made by the
 run's instance key over the DSSE Pre-Authentication Encoding (PAE).
+
+A signed root statement chain (`prismpath-root-statement/3`) exports statement by statement with
+`export_root_statements`, and any one signature envelope wraps as a Sigstore bundle v0.3 with `to_bundle`
+(sections 4 and 5 of the spec). The receipts and the signed roots stay the source.
 """
 from __future__ import annotations
 
 import base64
 import binascii
-import gc
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
 
 from prismpath.kernel import canon2
-from prismpath.ledgers import core_evidence, root_statement
+from prismpath.ledgers import core_evidence, root_statement, witness_reader
+from prismpath.onion import keys as onion_keys
 
 PAYLOAD_TYPE = "application/vnd.in-toto+json"
 STATEMENT_TYPE = "https://in-toto.io/Statement/v1"
@@ -28,19 +32,6 @@ SUBJECT_FILES = ("receipts.jsonl", "receipts.roots.jsonl")
 
 class Bad(core_evidence.Bad, ValueError):
     """An envelope or run that fails in-toto / DSSE or core run verification."""
-
-
-_KEY_CACHE: Dict[str, root_statement.InstanceKey] = {}
-_ORIG_INSTANCE_INIT = root_statement.InstanceKey.__init__
-
-
-def _tracking_init(self, private_key, public_raw: bytes, path: Optional[str] = None):
-    _ORIG_INSTANCE_INIT(self, private_key, public_raw, path)
-    _KEY_CACHE[self.key_id] = self
-
-
-if root_statement.InstanceKey.__init__ is _ORIG_INSTANCE_INIT:
-    root_statement.InstanceKey.__init__ = _tracking_init
 
 
 def pae(payload_type: str, payload: bytes) -> bytes:
@@ -114,8 +105,8 @@ def _candidate_key_files(run: Path) -> Iterable[Path]:
                     yield path
 
 
-def _load_key_arg(arg: Any) -> root_statement.InstanceKey:
-    if isinstance(arg, root_statement.InstanceKey):
+def _load_key_arg(arg: Any) -> onion_keys.Signer:
+    if isinstance(arg, onion_keys.Signer):
         return arg
     path = Path(arg)
     if path.is_dir():
@@ -128,7 +119,7 @@ def _load_key_arg(arg: Any) -> root_statement.InstanceKey:
         raise Bad(f"instance key {path} could not be loaded: {exc}") from None
 
 
-def _find_instance_key(run: Path, keys: Any = None, instance_key: Any = None) -> root_statement.InstanceKey:
+def _find_instance_key(run: Path, keys: Any = None, instance_key: Any = None) -> onion_keys.Signer:
     pub_path = run / "instance.pub"
     if not pub_path.is_file():
         raise Bad("the run has no instance.pub")
@@ -140,21 +131,10 @@ def _find_instance_key(run: Path, keys: Any = None, instance_key: Any = None) ->
         loaded = _load_key_arg(explicit)
         if loaded.public_raw != want_pub or loaded.key_id != want_id:
             raise Bad("the given instance key does not match the run's instance.pub")
-        _KEY_CACHE[want_id] = loaded
         return loaded
-
-    cached = _KEY_CACHE.get(want_id)
-    if cached is not None and cached.public_raw == want_pub:
-        return cached
-
-    for obj in gc.get_objects():
-        if isinstance(obj, root_statement.InstanceKey) and obj.public_raw == want_pub:
-            _KEY_CACHE[want_id] = obj
-            return obj
 
     env_key = root_statement.key_from_env()
     if env_key is not None and env_key.public_raw == want_pub:
-        _KEY_CACHE[want_id] = env_key
         return env_key
 
     for candidate in _candidate_key_files(run):
@@ -163,7 +143,6 @@ def _find_instance_key(run: Path, keys: Any = None, instance_key: Any = None) ->
         except Exception:
             continue
         if loaded.public_raw == want_pub:
-            _KEY_CACHE[want_id] = loaded
             return loaded
 
     raise Bad(f"cannot find the instance private key for {run}; pass keys=... or set {root_statement.INSTANCE_KEY_ENV}")
@@ -171,7 +150,7 @@ def _find_instance_key(run: Path, keys: Any = None, instance_key: Any = None) ->
 
 def _build_predicate(run: Path) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     try:
-        core_evidence._check(run, None, None)
+        core_evidence.check(run, None, None)
     except core_evidence.Bad as exc:
         raise Bad(str(exc)) from None
     except (KeyError, TypeError, ValueError, AttributeError, IndexError) as exc:
@@ -179,7 +158,7 @@ def _build_predicate(run: Path) -> Tuple[Dict[str, Any], Dict[str, Any]]:
 
     manifest = canon2.loads((run / "run.json").read_bytes().rstrip(b"\n"))
     statement = canon2.loads((run / "receipts.roots.jsonl").read_bytes().rstrip(b"\n"))
-    image_rows = [canon2.loads(line) for line in core_evidence._lines(run / "images.jsonl")]
+    image_rows = [canon2.loads(line) for line in core_evidence.evidence_lines(run / "images.jsonl")]
     unique_images = {row["image_sha256"] for row in image_rows}
     image_sha256 = next(iter(unique_images)) if len(unique_images) == 1 else manifest["images_sha256"]
 
@@ -193,8 +172,13 @@ def _build_predicate(run: Path) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     return predicate, statement
 
 
-def _export_one(run: Path, keys: Any = None, instance_key: Any = None) -> Dict[str, Any]:
+def _export_one(run: Path, keys: Any = None, instance_key: Any = None, witness_pin: Any = None) -> Dict[str, Any]:
     predicate, _root_stmt = _build_predicate(run)
+    try:
+        witness_reader.require_witness_of_core_run(
+            run, None, None if witness_pin is None else _read_pub_bytes(witness_pin, "witness"))
+    except witness_reader.WitnessRefusal as refusal:
+        raise Bad(str(refusal)) from None
     signer = _find_instance_key(run, keys=keys, instance_key=instance_key)
     subject = [
         {"name": name, "digest": {"sha256": core_evidence.sha256_hex((run / name).read_bytes())}}
@@ -206,6 +190,14 @@ def _export_one(run: Path, keys: Any = None, instance_key: Any = None) -> Dict[s
         "predicateType": PREDICATE_TYPE,
         "predicate": predicate,
     }
+    return sign_statement(statement, signer)
+
+
+def sign_statement(statement: Dict[str, Any], signer: onion_keys.Signer) -> Dict[str, Any]:
+    """A DSSE envelope of the in-toto Statement v1 `statement`: its canon/2 bytes as the payload, signed by the
+    instance key `signer` over the PAE, with the key id as the hint."""
+    if not isinstance(statement, dict) or statement.get("_type") != STATEMENT_TYPE:
+        raise Bad(f"a statement to sign has _type {STATEMENT_TYPE}")
     payload_bytes = canon2.dumps(statement)
     sig_bytes = signer.sign(pae(PAYLOAD_TYPE, payload_bytes))
     return {
@@ -220,10 +212,55 @@ def _export_one(run: Path, keys: Any = None, instance_key: Any = None) -> Dict[s
     }
 
 
-def export(run_dir: Union[Path, str], keys: Any = None, *, instance_key: Any = None) -> List[Dict[str, Any]]:
-    """Export each sealed core run in `run_dir` as a DSSE envelope carrying an in-toto Statement v1."""
+def open_statement(envelope: Any, public_raw: bytes, predicate_type: str) -> Dict[str, Any]:
+    """The Statement v1 a DSSE envelope carries, once the envelope has its three members, a payload in canonical
+    base64 and canonical canon/2, the Statement v1 fields with `predicate_type`, and a signature that verifies
+    under the 32 raw public bytes `public_raw` over the PAE. `Bad` otherwise. Key ids are a hint only: every
+    entry whose signature verifies counts, and one that does not is skipped."""
+    if not isinstance(envelope, dict) or set(envelope) != {"payloadType", "payload", "signatures"}:
+        raise Bad("the DSSE envelope must be an object with payloadType, payload and signatures")
+    if envelope["payloadType"] != PAYLOAD_TYPE:
+        raise Bad(f"the DSSE payloadType is not {PAYLOAD_TYPE}")
+    payload_bytes = _b64_decode(envelope["payload"], "payload")
+    sigs = envelope["signatures"]
+    if not isinstance(sigs, list) or not sigs:
+        raise Bad("the DSSE envelope carries no signatures")
+    core_evidence.public_key(bytes(public_raw), "signer")
+    public = bytes(public_raw)
+    onion_keys.require()
+    message = pae(PAYLOAD_TYPE, payload_bytes)
+    verified = False
+    for entry in sigs:
+        if not isinstance(entry, dict) or not isinstance(entry.get("sig"), str):
+            continue
+        try:
+            signature = _b64_decode(entry["sig"], "signature")
+        except (Bad, ValueError):
+            continue
+        if onion_keys.verify(public, signature, message):
+            verified = True
+    if not verified:
+        raise Bad("no DSSE signature verifies under the key given")
+    try:
+        statement = canon2.loads(payload_bytes)
+    except canon2.Canon2Error as exc:
+        raise Bad(f"the in-toto statement payload is not a canon/2 document ({exc.rule})") from None
+    if not isinstance(statement, dict) or canon2.dumps(statement) != payload_bytes:
+        raise Bad("the in-toto statement payload is not in its canonical canon/2 spelling")
+    if set(statement) != {"_type", "subject", "predicateType", "predicate"} or statement["_type"] != STATEMENT_TYPE:
+        raise Bad("the in-toto statement does not have the Statement v1 fields")
+    if statement["predicateType"] != predicate_type:
+        raise Bad(f"the in-toto statement predicateType is not {predicate_type}")
+    return statement
+
+
+def export(run_dir: Union[Path, str], keys: Any = None, *, instance_key: Any = None,
+           witness_pin: Any = None) -> List[Dict[str, Any]]:
+    """Export each sealed core run in `run_dir` as a DSSE envelope carrying an in-toto Statement v1. With the reader's
+    own `witness_pin` (a path or the raw key) a run the witness does not let verify is refused as `agent verify`
+    refuses it (`witness_reader`), and with none nothing is asked of a witness."""
     runs = _sealed_runs(Path(run_dir))
-    return [_export_one(run, keys=keys, instance_key=instance_key) for run in runs]
+    return [_export_one(run, keys=keys, instance_key=instance_key, witness_pin=witness_pin) for run in runs]
 
 
 def _read_pub_bytes(value: Any, what: str) -> bytes:
@@ -232,7 +269,7 @@ def _read_pub_bytes(value: Any, what: str) -> bytes:
     elif isinstance(value, (bytes, bytearray, memoryview)):
         raw = bytes(value)
     elif isinstance(value, (Path, str)):
-        if isinstance(value, str) and core_evidence._hex_of(value, 32) and not Path(value).exists():
+        if isinstance(value, str) and core_evidence.hex_of(value, 32) and not Path(value).exists():
             raw = bytes.fromhex(value)
         else:
             path = Path(value)
@@ -241,7 +278,7 @@ def _read_pub_bytes(value: Any, what: str) -> bytes:
             raw = path.read_bytes()
     else:
         raise Bad(f"pinned {what} key is not a path or 32-byte Ed25519 public key")
-    core_evidence._public_key(raw, what)
+    core_evidence.public_key(raw, what)
     return raw
 
 
@@ -321,7 +358,7 @@ def _verify_one(
     for entry in sigs:
         if not isinstance(entry, dict) or set(entry) != {"keyid", "sig"}:
             raise Bad("each DSSE signature must have keyid and sig")
-        if not core_evidence._hex_of(entry["keyid"], 32):
+        if not core_evidence.hex_of(entry["keyid"], 32):
             raise Bad("the DSSE signature keyid is not a 32-byte lowercase hex SHA-256 digest")
         sig_raw = _b64_decode(entry["sig"], "signature")
         if len(sig_raw) != 64:
@@ -334,8 +371,8 @@ def _verify_one(
 
     authority_raw = (run / "authority.pub").read_bytes()
     instance_raw = (run / "instance.pub").read_bytes()
-    core_evidence._public_key(authority_raw, "authority")
-    core_evidence._public_key(instance_raw, "instance")
+    core_evidence.public_key(authority_raw, "authority")
+    core_evidence.public_key(instance_raw, "instance")
 
     if auth_pin is not None and auth_pin != authority_raw:
         raise Bad("the run's authority key is not the pinned authority key")
@@ -344,18 +381,17 @@ def _verify_one(
 
     verify_raw = inst_pin if inst_pin is not None else instance_raw
     verify_key_id = core_evidence.sha256_hex(verify_raw)
-    verify_pub = core_evidence._public_key(verify_raw, "instance")
-    _Priv, _Pub, _ser, InvalidSignature = root_statement._ed25519()
+    core_evidence.public_key(verify_raw, "instance")
+    verify_pub = bytes(verify_raw)
+    onion_keys.require()
 
     pae_bytes = pae(envelope["payloadType"], payload_bytes)
     matching = [sig_raw for keyid, sig_raw in parsed_sigs if keyid == verify_key_id]
     if not matching:
         raise Bad("the DSSE envelope is not signed by the run's instance key")
     for sig_raw in matching:
-        try:
-            verify_pub.verify(sig_raw, pae_bytes)
-        except (InvalidSignature, ValueError):
-            raise Bad("the DSSE PAE signature does not verify") from None
+        if not onion_keys.verify(verify_pub, sig_raw, pae_bytes):
+            raise Bad("the DSSE PAE signature does not verify")
 
     try:
         statement = canon2.loads(payload_bytes)
@@ -381,7 +417,7 @@ def _verify_one(
         digest = item["digest"]
         if not isinstance(name, str) or name not in core_evidence.FILES:
             raise Bad(f"the in-toto subject names an unexpected file: {name!r}")
-        if not isinstance(digest, dict) or set(digest) != {"sha256"} or not core_evidence._hex_of(digest["sha256"], 32):
+        if not isinstance(digest, dict) or set(digest) != {"sha256"} or not core_evidence.hex_of(digest["sha256"], 32):
             raise Bad(f"the in-toto subject for {name} does not carry a valid sha256 digest")
         actual_sha256 = core_evidence.sha256_hex((run / name).read_bytes())
         if actual_sha256 != digest["sha256"]:
@@ -405,6 +441,10 @@ def _verify_one(
         )
     except core_evidence.Bad as exc:
         raise Bad(str(exc)) from None
+    summary = dict(summary)
+    summary["pinned"] = auth_pin is not None and inst_pin is not None
+    summary["pinned_authority"] = auth_pin is not None
+    summary["pinned_instance"] = inst_pin is not None
     return summary
 
 
@@ -446,6 +486,7 @@ def verify(
         "replayed": sum(s["replayed"] for s in summaries),
         "agree": sum(s["agree"] for s in summaries),
         "disagree": sum(s["disagree"] for s in summaries),
+        "pinned": all(s["pinned"] for s in summaries),
         "root_statement": "signed" if all(s["root_statement"] == "signed" for s in summaries) else "signed-unpinned",
     }
 
@@ -460,10 +501,147 @@ def import_envelopes(
     env_list = [envelopes] if isinstance(envelopes, dict) else list(envelopes)
     run_path = Path(run_dir)
     if len(env_list) == 1 and (run_path / "run.json").exists() and not (run_path / "receipts.roots.jsonl").exists():
-        payload_bytes = _b64_decode(env_list[0].get("payload"), "payload")
-        stmt = canon2.loads(payload_bytes)
-        pred = stmt.get("predicate", {})
+        env = env_list[0]
+        if not isinstance(env, dict):
+            raise Bad("the DSSE envelope must be an object with payloadType, payload and signatures")
+        payload_bytes = _b64_decode(env.get("payload"), "payload")
+        try:
+            stmt = canon2.loads(payload_bytes)
+        except canon2.Canon2Error as exc:
+            raise Bad(f"the in-toto statement payload is not a canon/2 document ({exc.rule})") from None
+        pred = stmt.get("predicate", {}) if isinstance(stmt, dict) else {}
         if isinstance(pred, dict) and all(k in pred for k in core_evidence.ROOT_MEMBERS):
             root_doc = {k: pred[k] for k in core_evidence.ROOT_MEMBERS}
-            (run_path / "receipts.roots.jsonl").write_bytes(canon2.dumps(root_doc) + b"\n")
+            target = run_path / "receipts.roots.jsonl"
+            target.write_bytes(canon2.dumps(root_doc) + b"\n")
+            try:
+                return verify(env_list, run_dir, pinned_keys, **kwargs)
+            except BaseException:
+                target.unlink(missing_ok=True)
+                raise
     return verify(env_list, run_dir, pinned_keys, **kwargs)
+
+
+# ----------------------------------------------------------------- root statement chains
+# A signed root statement chain (`prismpath-root-statement/3`: an audit log's or an epoch chain's) exported
+# statement by statement. The statement stays the source. It is carried verbatim as the predicate, its own
+# signature over its own domain prefix included, and the subject names it by its content address, the
+# SHA-256 of its canon/2 bytes, which the next statement names as `prev` and `ledger anchor` stamps.
+ROOT_STATEMENT_PREDICATE_TYPE = "https://prismpath.dev/attestations/root-statement/v1"
+
+
+def _statement_subject_name(statement: Dict[str, Any]) -> str:
+    return f"{statement['log']}/{statement['seq']}"
+
+
+def export_root_statements(statements_path: Union[Path, str], instance_key: Any) -> List[Dict[str, Any]]:
+    """One DSSE envelope per statement of a root statement file, each an in-toto Statement v1 whose subject is
+    the statement by its hash and whose predicate is the statement itself. `instance_key` (an InstanceKey or the
+    path of one) is the key that signed the statements, and it signs the envelopes too: an envelope is a second
+    signature by the same key over the PAE, so it adds a reader and claims nothing the statement does not."""
+    signer = _load_key_arg(instance_key)
+    statements, findings = root_statement.read_statements(str(statements_path))
+    bad = [f for f in findings if f["finding"] != "interrupted_statement"]
+    if bad or any(not s for s in statements):
+        raise Bad(f"{statements_path} holds a statement that does not read")
+    out = []
+    for statement in statements:
+        if not root_statement.well_formed(statement, statement.get("log")):
+            raise Bad(f"statement {statement.get('seq')!r} is not a well formed {root_statement.STATEMENT_FORMAT}")
+        if statement["key_id"] != signer.key_id:
+            raise Bad(f"statement {statement['seq']} is signed by another key than the one given")
+        if not root_statement.verify_signature(statement):
+            raise Bad(f"statement {statement['seq']}'s own signature does not verify")
+        envelope_statement = {
+            "_type": STATEMENT_TYPE,
+            "subject": [{"name": _statement_subject_name(statement),
+                         "digest": {"sha256": root_statement.statement_hash(statement)}}],
+            "predicateType": ROOT_STATEMENT_PREDICATE_TYPE,
+            "predicate": statement,
+        }
+        out.append(sign_statement(envelope_statement, signer))
+    return out
+
+
+def verify_root_statements(envelopes: List[Dict[str, Any]], statements_path: Union[Path, str],
+                           pinned: Optional[Iterable[Any]] = None) -> Dict[str, Any]:
+    """Check envelopes from `export_root_statements` against the statements file, or Bad.
+
+    Each envelope must open under the key its predicate names (and that key must be pinned when `pinned` is
+    given), carry exactly one subject naming its predicate by hash, and hold as its predicate, byte for byte in
+    canon/2, the statement at that position of the file, whose own signature verifies. The envelopes must cover
+    the file's statements in order. The chain and the log it covers are `root_statement.verify_chain`'s to check."""
+    statements, _findings = root_statement.read_statements(str(statements_path))
+    if not isinstance(envelopes, list) or not envelopes:
+        raise Bad("no DSSE envelopes given")
+    if len(envelopes) != len(statements):
+        raise Bad(f"{len(envelopes)} envelope(s) for {len(statements)} statement(s)")
+    pinned_ids = {core_evidence.sha256_hex(_read_pub_bytes(p, "instance")) for p in pinned} if pinned else set()
+    for index, (envelope, held) in enumerate(zip(envelopes, statements)):
+        if not held or not root_statement.well_formed(held, held.get("log")):
+            raise Bad(f"statement {index} of the file does not read")
+        public_raw = bytes.fromhex(held["public_key"])
+        if pinned_ids and held["key_id"] not in pinned_ids:
+            raise Bad(f"statement {index} is signed by a key that is not pinned")
+        opened = open_statement(envelope, public_raw, ROOT_STATEMENT_PREDICATE_TYPE)
+        predicate = opened["predicate"]
+        if not isinstance(predicate, dict) or canon2.dumps(predicate) != canon2.dumps(held):
+            raise Bad(f"envelope {index}'s predicate is not statement {index} of the file")
+        subject = opened["subject"]
+        want = [{"name": _statement_subject_name(held), "digest": {"sha256": root_statement.statement_hash(held)}}]
+        if subject != want:
+            raise Bad(f"envelope {index}'s subject does not name statement {index} by its hash")
+        if root_statement.key_id_of(public_raw) != held["key_id"] or not root_statement.verify_signature(held):
+            raise Bad(f"statement {index}'s own signature does not verify")
+    return {"statements": len(statements), "pinned": bool(pinned_ids),
+            "last_statement_sha256": root_statement.statement_hash(statements[-1])}
+
+
+# ----------------------------------------------------------------- Sigstore bundle v0.3
+# A DSSE envelope wrapped as a Sigstore bundle, so tools that read bundles (cosign, sigstore-python, policy
+# controllers) can read our evidence. The key is named by its hint, the same key id as the DSSE `keyid`, and is
+# never put in the bundle: a reader pins it out of band, as for the envelope. No transparency log entry is
+# claimed. `tlogEntries` is empty until a deployment submits the envelope to a log (section 3 of the spec).
+BUNDLE_MEDIA_TYPE = "application/vnd.dev.sigstore.bundle.v0.3+json"
+
+
+def to_bundle(envelope: Dict[str, Any]) -> Dict[str, Any]:
+    """The Sigstore bundle v0.3 (JSON) of one DSSE envelope with one signature."""
+    if not isinstance(envelope, dict) or set(envelope) != {"payloadType", "payload", "signatures"}:
+        raise Bad("the DSSE envelope must be an object with payloadType, payload and signatures")
+    sigs = envelope["signatures"]
+    if not isinstance(sigs, list) or len(sigs) != 1 or not isinstance(sigs[0], dict) \
+            or set(sigs[0]) != {"keyid", "sig"} or not core_evidence.hex_of(sigs[0]["keyid"], 32):
+        raise Bad("a bundle carries a DSSE envelope with exactly one signature and a key id")
+    return {
+        "mediaType": BUNDLE_MEDIA_TYPE,
+        "verificationMaterial": {"publicKey": {"hint": sigs[0]["keyid"]}, "tlogEntries": []},
+        "dsseEnvelope": {"payload": envelope["payload"], "payloadType": envelope["payloadType"],
+                         "signatures": [{"sig": sigs[0]["sig"], "keyid": sigs[0]["keyid"]}]},
+    }
+
+
+def from_bundle(bundle: Any) -> Dict[str, Any]:
+    """The DSSE envelope a bundle from `to_bundle` carries, or Bad. The hint must be the signature's key id. A
+    bundle with transparency log entries or a certificate is refused, because this reader checks neither."""
+    if not isinstance(bundle, dict) or set(bundle) != {"mediaType", "verificationMaterial", "dsseEnvelope"}:
+        raise Bad("a bundle has mediaType, verificationMaterial and dsseEnvelope")
+    if bundle["mediaType"] != BUNDLE_MEDIA_TYPE:
+        raise Bad(f"the bundle mediaType is not {BUNDLE_MEDIA_TYPE}")
+    material = bundle["verificationMaterial"]
+    if not isinstance(material, dict) or set(material) - {"publicKey", "tlogEntries"} \
+            or not isinstance(material.get("publicKey"), dict) or set(material["publicKey"]) != {"hint"}:
+        raise Bad("the bundle's verification material is not a public key hint")
+    if material.get("tlogEntries", []) != []:
+        raise Bad("the bundle carries transparency log entries, which this reader does not check")
+    dsse = bundle["dsseEnvelope"]
+    if not isinstance(dsse, dict) or set(dsse) != {"payload", "payloadType", "signatures"}:
+        raise Bad("the bundle's dsseEnvelope must have payload, payloadType and signatures")
+    sigs = dsse["signatures"]
+    if not isinstance(sigs, list) or len(sigs) != 1 or not isinstance(sigs[0], dict) \
+            or set(sigs[0]) != {"keyid", "sig"}:
+        raise Bad("the bundle's envelope carries exactly one signature with a key id")
+    if sigs[0]["keyid"] != material["publicKey"]["hint"]:
+        raise Bad("the bundle's key hint is not the signature's key id")
+    return {"payloadType": dsse["payloadType"], "payload": dsse["payload"],
+            "signatures": [{"keyid": sigs[0]["keyid"], "sig": sigs[0]["sig"]}]}

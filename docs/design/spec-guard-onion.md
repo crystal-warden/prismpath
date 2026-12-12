@@ -13,8 +13,9 @@ its own filter: a deterministic blocklist applied to model input and output insi
 component. Good discipline, wrong location: per app, per language, unversioned, untestable in
 isolation, and it protects exactly one caller.
 
-This spec makes the safety boundary a **layer**: authored once, inherited by every adapter, bypassable
-by none.
+This spec makes the safety boundary a **layer**, authored once and inherited by every adapter that
+composes it. It is optional, it is not part of the portable kernels, and it is a literal pattern floor
+that obfuscated text can slip past.
 
 ## 1.5 Scope & responsibility boundary
 
@@ -31,11 +32,13 @@ PrismPath draws the line deliberately:
   sandbox that silently degrades to an unsafe fallback is worse than none, so ours refuses instead.
 - **Delegated:** **content** safety. The model owns it; an opt in guard can back it up.
 
-This guard therefore ships as an **optional** layer: the Python reference (`guard.py`) and Journeyman's
-`guard.ts`, the latter genuinely warranted (a learning app for possibly vulnerable users on a weak local
+This guard therefore ships as an **optional** layer: the Python reference (`guard.py`) and a TypeScript
+port, the latter genuinely warranted (an app for possibly vulnerable users on a weak local
 model). It is deliberately **not** embedded in the portable Rust/Go/JS kernels: a conformant kernel is
 *not* a content guarded one, and each kernel's `CONFORMANCE.md` says so. Compose a guard at the worker
-boundary if your deployment wants one; otherwise content safety rests with the model.
+boundary if your deployment wants one; otherwise content safety rests with the model. The Rust
+implementation (`prismpath-rs/src/guard`, behind the `guard` feature) is a module of its own beside the
+kernel and not part of it, held to the same frozen corpora as the Python and TypeScript guards.
 
 ## 2. The two author model
 
@@ -89,7 +92,7 @@ asserted. That is the same C1 compensation the ledger spec calls "bind the logic
 ### 3.6 Separate authorship, separate signing
 Floor and augmentation are separate documents with separate `authority:` fields and separate source
 hashes. They are reviewed on different cadences by different people and should be signed by different
-keys. The `Policy.source_hash` is the hook for that; signing itself is future work (§5).
+keys. The `Policy.source_hash` is the hook for that; signing itself shipped as Ed25519 signed packs (§5, [spec-secure-hotswap.md](spec-secure-hotswap.md)).
 
 ## 4. What this does NOT do *(read before claiming anything)*
 
@@ -117,8 +120,15 @@ keys. The `Policy.source_hash` is the hook for that; signing itself is future wo
    `prismpath/portable/conformance/safety.json`; a second, independent TypeScript guard passes them)*
 5. Policy signing + `arch_guard` signal that flags a model call not routed through a guard.
    *(policy signing shipped: Ed25519 signed packs with envelope conformance, see
-   [spec-secure-hotswap.md](spec-secure-hotswap.md); the arch_guard unguarded model call signal
-   remains open)*
+   [spec-secure-hotswap.md](spec-secure-hotswap.md). `arch_guard` now checks layers, a governor rule, which fails a
+   file outside the onion and tooling layers that both calls `decide` and calls `append` with two or more arguments,
+   and a decision flow rule, which follows a decision through the package to the writes and acts it can see.
+   The agent's hook, MCP proxy and egress proxy and the gateway decide through `prismpath/onion/governor.py`, and
+   [architecture.md](architecture.md) section 6 lists what does not. The signal that flags a model call not routed
+   through a guard is `tools/arch_model_calls.py`. It lists each post to a chat completions endpoint and each call of a
+   model port's `generate` that sits in a function with no `guarded_exchange` call, and a new one fails
+   `arch_guard`. The existing sites are in the baseline under `model_calls`. The rule reads the function a call sits
+   in and does not follow a model client passed into it)*
 
 ## 6. Claim upgrade gate
 

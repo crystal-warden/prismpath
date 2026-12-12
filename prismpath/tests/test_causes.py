@@ -44,7 +44,7 @@ def test_registry_frozen():
     """Append-only means this hash changes ONLY when rows are appended. If this test fails
     without an append, a shipped (code, name, class) was altered — that is the defect."""
     assert causes.registry_sha256() == (
-        "45c465f0b3d4700c949a5c5bbfcf0126e98c9651dd1ecdda6742bd659e3090a8")
+        "5b251b6aa1cc7140511538743c2b3b2b619c530900c55e74bb554066c3d2d1c6")
 
 
 # ------------------------------------------------------------------- binding to the codebase
@@ -54,7 +54,7 @@ _CAUSE_NAME = r"([a-z]+:[a-z0-9-]+)"
 
 
 def _verifier_source() -> str:
-    """The pack verifier's own text, resolved through the module object: `prismpath/policy_pack.py`
+    """The pack verifier's own text, resolved through the module object: `prismpath/hotswap/policy_pack.py`
     is now a deprecation shim, so path arithmetic from causes.py reads the wrong file and the
     binding assertions below pass over an empty string."""
     return Path(policy_pack.__file__).read_text()

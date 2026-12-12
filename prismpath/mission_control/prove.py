@@ -4,7 +4,7 @@
 
 Text-in: callers POST a flow *document*, never a server-side path. That is what makes this a clean,
 safe API for other services — there is no filesystem surface to traverse. All proving runs against
-the same `prismpath.model_check` the kernel and CLI use, so a verdict here is the verdict everywhere.
+the same `prismpath.kernel.model_check` the kernel and CLI use, so a verdict here is the verdict everywhere.
 """
 from fastapi import APIRouter, HTTPException
 
@@ -35,7 +35,7 @@ def prove_level_m(req: ProveLevelMReq):
 
 @router.post("/reach")
 def prove_reach(req: ProveReachReq):
-    """Bounded reachability for each target node under an optional assumption. Verdicts are
+    """Bounded reachability for each node asked about under an optional assumption. Verdicts are
     yes | may | no; `results` carries the witness path so the command center can paint it."""
     from prismpath.kernel import model_check
     graph = _graph(req.flow)

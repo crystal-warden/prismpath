@@ -33,8 +33,8 @@ The package is grouped by concern:
     prismpath.mission_control  the operator's console
     prismpath.portable       the frozen conformance corpora every kernel is judged by, and their generators
 
-Every pre regroup name (prismpath.engine, prismpath.checkpoint, ...) still imports and is the same module
-object as its grouped counterpart, with a DeprecationWarning; the aliases go away in a later release. The reading order for "a flow becomes a decision" is kernel.parser,
+A module is imported from its package (prismpath.kernel.engine, prismpath.ledgers.checkpoint). The pre regroup flat
+names are gone. The reading order for "a flow becomes a decision" is kernel.parser,
 kernel.predicates, kernel.engine, kernel.causes, kernel.analysis. Who the pieces are for: the process
 owner authors and tests the flow; the engineer establishes the contract once and delivers; the operator
 runs, swaps, attests, and reads the trail; the assessor anchors and verifies the receipts.
@@ -42,6 +42,18 @@ runs, swaps, attests, and reads the trail; the assessor anchors and verifies the
 This module re exports the connector SDK, which is what an adapter imports to plug a domain in behind the
 six ports (adapters/ADAPTER_GUIDE.md).
 """
-from prismpath.workers.connector import BaseConnector, node, PayloadFlattener
-
 __all__ = ["BaseConnector", "node", "PayloadFlattener"]
+
+
+def __getattr__(name):
+    """The connector SDK loads when it is first asked for, so importing the kernel does not load a worker."""
+    if name in __all__:
+        from prismpath.workers import connector
+        value = getattr(connector, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__():
+    return sorted(set(globals()) | set(__all__))

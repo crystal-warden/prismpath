@@ -57,8 +57,8 @@ import os
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 from prismpath import canon
-from prismpath.extras import MissingExtra
 from prismpath.ledgers import ledger_ots as merkle
+from prismpath.onion import keys
 
 # A statement is written as `prismpath-root-statement/3`, a canon/2 document that names its encoding,
 # carries its time as an integer of microseconds, and states a root of the RFC 6962 tree
@@ -76,7 +76,7 @@ DEFAULT_KEY_NAME = "instance"
 LOG_AUDIT = "audit-log"
 LOG_EPOCH_CHAIN = "epoch-chain"
 
-_BODY_FIELDS = ("format", "encoding", "log", "seq", "root", "leaves", "prev", "time_us", "trigger",
+BODY_FIELDS = ("format", "encoding", "log", "seq", "root", "leaves", "prev", "time_us", "trigger",
                 "key_id", "public_key", "policy")
 
 # Findings that make a chain invalid. `interrupted_statement` (a torn final line from a crash mid
@@ -94,50 +94,25 @@ UNSIGNED = "unsigned"                # no statements, and no key was pinned: a l
 INVALID = "invalid"                  # at least one fatal finding
 
 
-def _ed25519():
-    try:
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
-        from cryptography.hazmat.primitives import serialization
-        from cryptography.exceptions import InvalidSignature
-    except ImportError as exc:
-        raise MissingExtra("signing", "cryptography") from exc
-    return Ed25519PrivateKey, Ed25519PublicKey, serialization, InvalidSignature
+# The older private name, the same function until the shims go: integrations read it. New code calls
+# `prismpath.onion.keys`.
+_ed25519 = keys.primitives
+key_id_of = keys.key_id_of        # sha256 hex of the raw 32 byte public key, the identity the authority keys use
+fingerprint = keys.fingerprint    # the first 16 hex characters of the key id
 
 
-def key_id_of(public_raw: bytes) -> str:
-    """sha256 hex of the raw 32 byte public key: the same identity rule the authority keys use, so one
-    revocation list and one comparison serve both."""
-    return canon.sha256_hex(public_raw)
+class InstanceKey(keys.FileKey):
+    """A loaded instance private key, a file key behind the `Signer` port. It never renders its private half:
+    `repr` shows the fingerprint."""
 
-
-def fingerprint(key_id: str) -> str:
-    """The short form people read and compare: the first 16 hex characters of the key id."""
-    return key_id[:16]
-
-
-class InstanceKey:
-    """A loaded instance private key. It never renders its private half: `repr` shows the fingerprint."""
-
-    def __init__(self, private_key, public_raw: bytes, path: Optional[str] = None):
-        self._private = private_key
-        self.public_raw = public_raw
-        self.key_id = key_id_of(public_raw)
-        self.fingerprint = fingerprint(self.key_id)
-        self.path = path
+    def __init__(self, private_key, public_raw: Optional[bytes] = None, path: Optional[str] = None):
+        super().__init__(private_key, public_raw, path)
 
     @classmethod
     def load(cls, path: str) -> "InstanceKey":
-        _Priv, _Pub, ser, _Inv = _ed25519()
-        with open(path, "rb") as handle:
-            private_key = ser.load_pem_private_key(handle.read(), password=None)
-        public_raw = private_key.public_key().public_bytes(ser.Encoding.Raw, ser.PublicFormat.Raw)
-        return cls(private_key, public_raw, path)
-
-    def sign(self, data: bytes) -> bytes:
-        return self._private.sign(data)
-
-    def __repr__(self) -> str:
-        return f"InstanceKey(fingerprint={self.fingerprint!r})"
+        key = super().load(path)
+        key.public_raw                    # worked out now: an instance key that loads has a public half
+        return key
 
 
 def keygen(out_dir: str, name: str = DEFAULT_KEY_NAME) -> dict:
@@ -145,44 +120,22 @@ def keygen(out_dir: str, name: str = DEFAULT_KEY_NAME) -> dict:
     bytes), the same file shapes `swap keygen` writes. It refuses to replace an existing key, because
     the statements an old key signed verify only against that key. Returns paths, key id and
     fingerprint; never the private material."""
-    Priv, _Pub, ser, _Inv = _ed25519()
-    os.makedirs(out_dir, exist_ok=True)
-    priv_path = os.path.join(out_dir, f"{name}.key")
-    pub_path = os.path.join(out_dir, f"{name}.pub")
-    for path in (priv_path, pub_path):
-        if os.path.exists(path):
-            raise FileExistsError(17, "refusing to replace an existing key (statements it signed verify only "
-                                      "against it); choose another --name or --out", path)
-    private_key = Priv.generate()
-    pem = private_key.private_bytes(ser.Encoding.PEM, ser.PrivateFormat.PKCS8, ser.NoEncryption())
-    fd = os.open(priv_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "wb") as handle:
-        handle.write(pem)
-    public_raw = private_key.public_key().public_bytes(ser.Encoding.Raw, ser.PublicFormat.Raw)
-    with open(pub_path, "wb") as handle:
-        handle.write(public_raw)
-    key_id = key_id_of(public_raw)
-    return {"private": priv_path, "public": pub_path, "key_id": key_id, "fingerprint": fingerprint(key_id),
-            "role": "instance"}
+    return {**keys.keygen(out_dir, name, replace=False), "role": "instance"}
 
 
-def load_public(path: str) -> bytes:
-    """A raw 32 byte Ed25519 public key file, as `keygen` and `swap keygen` write it."""
-    with open(path, "rb") as handle:
-        raw = handle.read()
-    if len(raw) != 32:
-        raise ValueError(f"{path}: not a raw 32 byte Ed25519 public key ({len(raw)} bytes)")
-    return raw
+load_public = keys.load_public    # a raw 32 byte Ed25519 public key file, as `keygen` and `swap keygen` write it
 
 
-def key_from_env(environ=None) -> Optional[InstanceKey]:
-    """The instance key named by PRISMPATH_INSTANCE_KEY, or None when it is unset or empty."""
+def key_from_env(environ=None) -> Optional[keys.Signer]:
+    """The instance key named by PRISMPATH_INSTANCE_KEY, or None when it is unset or empty. A value `unix:PATH`
+    names a signer daemon's socket (`prismpath.ledgers.signer_daemon`): the key stays in the daemon and each
+    signature is asked of it (`keys.load_signer`)."""
     environ = os.environ if environ is None else environ
     path = environ.get(INSTANCE_KEY_ENV, "").strip()
-    return InstanceKey.load(path) if path else None
+    return keys.load_signer(path, file_key=InstanceKey) if path else None
 
 
-def check_separation(instance_key: Optional[InstanceKey], authority_key_ids: Iterable[str]) -> None:
+def check_separation(instance_key: Optional[keys.Signer], authority_key_ids: Iterable[str]) -> None:
     """Refuse an instance key that is also a policy authority key: the key that authorizes policy must
     not be the key that attests what the deployment recorded under it."""
     if instance_key is not None and instance_key.key_id in set(authority_key_ids):
@@ -386,7 +339,7 @@ def verify_consistency(old_count: int, new_count: int, old_root: str, new_root: 
 
 def signed_bytes(statement: dict) -> bytes:
     """The bytes the signature covers: the domain prefix, then every field but `sig` in canon/2."""
-    return SIGNING_DOMAIN + canon.canon2_bytes({key: statement[key] for key in _BODY_FIELDS})
+    return SIGNING_DOMAIN + canon.canon2_bytes({key: statement[key] for key in BODY_FIELDS})
 
 
 def statement_hash(statement: dict) -> str:
@@ -406,16 +359,16 @@ def _link_hash(statement: dict) -> str:
         return "unreadable"
 
 
-def _now_us() -> int:
+def now_us() -> int:
     import time as _time
     return _time.time_ns() // 1000
 
 
-def make_statement(key: InstanceKey, *, log: str, seq: int, root: str, leaves: int, prev: str,
+def make_statement(key: keys.Signer, *, log: str, seq: int, root: str, leaves: int, prev: str,
                    trigger: str, policy: Optional[dict] = None, time_us: Optional[int] = None) -> dict:
     body = {"format": STATEMENT_FORMAT, canon.ENCODING_KEY: canon.CANON2, "log": log, "seq": int(seq),
             "root": root, "leaves": int(leaves), "prev": prev,
-            "time_us": int(time_us) if time_us is not None else _now_us(), "trigger": trigger,
+            "time_us": int(time_us) if time_us is not None else now_us(), "trigger": trigger,
             "key_id": key.key_id, "public_key": key.public_raw.hex(), "policy": policy}
     body["sig"] = key.sign(signed_bytes(body)).hex()
     return body
@@ -467,7 +420,7 @@ def read_statements(path: str, data: Optional[bytes] = None) -> Tuple[List[dict]
 class RootSigner:
     """Appends signed statements to one statements file, continuing the chain already in it."""
 
-    def __init__(self, key: InstanceKey, path: str, log: str = LOG_AUDIT):
+    def __init__(self, key: keys.Signer, path: str, log: str = LOG_AUDIT):
         self.key = key
         self.path = path
         self.log = log
@@ -480,6 +433,24 @@ class RootSigner:
             canon.atomic_write(path, "".join(line + "\n" for line in kept))
         self._seq = len(statements)
         self._prev = _link_hash(statements[-1]) if statements else ""
+        self._resume(statements)
+
+    def _resume(self, statements: List[dict]) -> None:
+        """With a key held by a signer daemon: when the daemon signed the next statement and the file does not hold
+        it (the writer stopped between the signature and the write, or the line was deleted), append that
+        statement, so the chain goes on from what was signed and not from a gap the daemon would refuse."""
+        head = getattr(self.key, "head", None)
+        if head is None:
+            return
+        held = head(self.log)
+        if not held or held.get("seq") != self._seq or held.get("prev") != self._prev                 or held.get("key_id") != self.key.key_id or not well_formed(held, self.log) or not verify_signature(held):
+            return
+        with open(self.path, "a", encoding="utf-8") as handle:
+            handle.write(canon.canon2_bytes(held).decode("utf-8") + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        self._seq += 1
+        self._prev = statement_hash(held)
 
     def sign(self, root: str, leaves: int, trigger: str, policy: Optional[dict] = None) -> dict:
         statement = make_statement(self.key, log=self.log, seq=self._seq, root=root, leaves=leaves,
@@ -495,20 +466,20 @@ class RootSigner:
         return statement
 
 
-def _verify_signature(statement: dict) -> bool:
-    _Priv, Pub, _ser, InvalidSignature = _ed25519()
+def verify_signature(statement: dict) -> bool:
+    keys.require()
     try:
-        Pub.from_public_bytes(bytes.fromhex(statement["public_key"])).verify(
-            bytes.fromhex(statement["sig"]), signed_bytes(statement))
-        return True
-    except (InvalidSignature, ValueError):
+        public_raw, signature = bytes.fromhex(statement["public_key"]), bytes.fromhex(statement["sig"])
+        message = signed_bytes(statement)
+    except ValueError:
         return False
+    return keys.verify(public_raw, signature, message)
 
 
-def _well_formed(statement: dict, log: str) -> bool:
+def well_formed(statement: dict, log: str) -> bool:
     if statement.get("format") != STATEMENT_FORMAT or statement.get("log") != log:
         return False
-    if any(key not in statement for key in _BODY_FIELDS + ("sig",)) or len(statement) != len(_BODY_FIELDS) + 1:
+    if any(key not in statement for key in BODY_FIELDS + ("sig",)) or len(statement) != len(BODY_FIELDS) + 1:
         return False
     if (statement["encoding"] != canon.CANON2 or not isinstance(statement["time_us"], int)
             or isinstance(statement["time_us"], bool)):
@@ -545,7 +516,7 @@ def verify_chain(statements: List[dict], read_findings: List[dict], root_at: Cal
         # statement of the wrong shape is reported here. Either way it stays in the chain as a link, with
         # the hash of what is there (nothing, for a line that could not be read), so the next statement's
         # `prev` is compared with the truth and a chain cannot be mended by deleting the damaged link.
-        if not statement or not _well_formed(statement, log):
+        if not statement or not well_formed(statement, log):
             if statement and statement.get("format") in OLD_SCHEME_FORMATS:
                 findings.append({"finding": "old_merkle_scheme", "statement": index, "format": statement["format"]})
             elif statement:
@@ -557,7 +528,7 @@ def verify_chain(statements: List[dict], read_findings: List[dict], root_at: Cal
         # (under that key), so a statement that names one key and was signed by another is one finding, not two.
         if key_id_of(bytes.fromhex(statement["public_key"])) != statement["key_id"]:
             findings.append({"finding": "key_id_mismatch", "statement": seq})
-        elif not _verify_signature(statement):
+        elif not verify_signature(statement):
             findings.append({"finding": "bad_signature", "statement": seq})
         if pinned_ids and statement["key_id"] not in pinned_ids:
             findings.append({"finding": "unpinned_key", "statement": seq,
@@ -670,10 +641,10 @@ def verify_receipt_bundle(bundle: dict, pinned: Optional[Iterable[bytes]] = None
               "index": bundle["receipt"].get("idx") == bundle["index"],
               "inclusion": merkle.verify_leaf(bundle["leaf"], [tuple(step) for step in bundle["path"]],
                                               statement.get("root", "")),
-              "well_formed": _well_formed(statement, LOG_AUDIT)}
+              "well_formed": well_formed(statement, LOG_AUDIT)}
     checks["covered"] = checks["well_formed"] and 0 <= bundle["index"] < statement["leaves"]
     checks["key_id"] = checks["well_formed"] and key_id_of(bytes.fromhex(statement["public_key"])) == statement["key_id"]
-    checks["signature"] = checks["key_id"] and _verify_signature(statement)
+    checks["signature"] = checks["key_id"] and verify_signature(statement)
     pinned_ids = {key_id_of(raw) for raw in pinned} if pinned else set()
     checks["pinned"] = (statement.get("key_id") in pinned_ids) if pinned_ids else None
     ok = all(value for name, value in checks.items() if name != "pinned") and checks["pinned"] is not False
@@ -691,3 +662,9 @@ def authority_key_ids_in(events: Iterable[dict]) -> List[str]:
         if isinstance(data, dict) and event.get("action") == "swap" and data.get("key_id"):
             found[str(data["key_id"])] = None
     return list(found)
+
+# The old private names stay importable. Patching one of them does not reach this module's own readers.
+_BODY_FIELDS = BODY_FIELDS
+_now_us = now_us
+_verify_signature = verify_signature
+_well_formed = well_formed

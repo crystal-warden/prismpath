@@ -16,6 +16,10 @@ signed, stale, invalid, unsigned or unchecked), and, given a policy host state d
 project or an evidence root, what that deployment is running: the active image, whether the pack it came
 from records this text's sha256, and whether the last attestation names the active image.
 
+`/inspect/validate` and `/inspect/lint` carry the authoring warnings (`flow_notes`) under `authoring`, apart from
+`findings`, which are `analyze`'s and stay as they were. A rules source named for a flow gets the parser's
+refusal, which points at `prismpath policy compile`, and the warnings or problems that command gives it.
+
 Authoring changes reach a running policy only through the signed path (plan section 3.4). The console never
 signs, packs, swaps or attests, and holds no authority key: the status names the commands of that path, to
 be run off the console by the people who hold the keys. Pinned authority keys are named as public key
@@ -31,8 +35,8 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from . import core, evidence, policy
-from .edit import _sha256_of_file
+from . import core, evidence, governance, policy
+from .edit import sha256_of_file
 from .files import file_kind
 from .posture import WRITE
 
@@ -59,10 +63,42 @@ class StatusReq(BaseModel):
                                                        "project or an evidence root.")
 
 
+# --------------------------------------------------------------------------- authoring warnings
+def _note(severity: str, code: str, message: str, node: Optional[str] = None, line: Optional[int] = None) -> dict:
+    return {"severity": severity, "code": code, "node": node, "line": line, "message": message}
+
+
+def flow_notes(graph) -> List[Dict[str, Any]]:
+    """The authoring warnings of a parsed flow, kept apart from `analyze`'s findings."""
+    from prismpath.kernel import analysis
+    return [_note(f.severity, f.code, f.message, f.node) for f in analysis.analyze_authoring(graph)]
+
+
+def rules_source_notes(flow_path: str, refusal: Exception) -> List[Dict[str, Any]]:
+    """A rules source opened as a flow: the parser's refusal, then what `prismpath policy compile` says about
+    the text when it can be read here, each with its line."""
+    from prismpath.kernel import parser, policy_source
+    notes = [_note("error", "rules-source", str(refusal))]
+    if os.path.getsize(flow_path) <= parser.MAX_FLOW_BYTES:
+        with open(flow_path, encoding="utf-8") as handle:
+            text = handle.read()
+        notes += [_note(severity, "policy-compile", message, None, line or None)
+                  for line, severity, message in policy_source.editor_notes(text, os.path.basename(flow_path))]
+    return notes
+
+
+def with_notes(report: Dict[str, Any], notes: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """`report` with the authoring notes added beside its findings. An error among them fails `ok`."""
+    errors = sum(1 for note in notes if note["severity"] == "error")
+    report.update({"authoring": notes, "authoring_errors": errors,
+                   "authoring_warnings": len(notes) - errors, "ok": report["ok"] and not errors})
+    return report
+
+
 # --------------------------------------------------------------------------- templates
 def _gallery() -> Dict[str, str]:
     from prismpath import cli
-    return cli._gallery_templates()
+    return cli.gallery_templates()
 
 
 def _template_parts(template_dir: str) -> List[str]:
@@ -136,9 +172,9 @@ def scaffold(req: ScaffoldReq, request: Request):
             raise HTTPException(409, f"refused: {req.name} already exists and is not a directory")
         intent = {"template": req.template, "name": req.name, "files": files}
         try:
-            with core.audit.audited("author.scaffold", intent, actor) as outcome:
+            with governance.governed("author.scaffold", intent, actor) as outcome:
                 _write_all(planned, directory)
-                outcome["detail"] = {"files": [{"path": item["path"], "sha256": _sha256_of_file(item["real"])}
+                outcome["detail"] = {"files": [{"path": item["path"], "sha256": sha256_of_file(item["real"])}
                                                for item in planned]}
         except FileExistsError as raced:            # another writer created a file after the check
             raise HTTPException(409, f"refused: {os.path.basename(str(raced.filename or ''))} appeared while the "
@@ -214,8 +250,8 @@ def _bounded_document(path: str, roots) -> Optional[dict]:
     or does not parse. Read for display only; a verdict on it comes from its own verifier."""
     from prismpath import canon
     try:
-        real, _root = evidence._confine(path, roots)
-        data = evidence._read_bounded(real, core.SETTINGS.max_file_bytes, "the document")
+        real, _root = evidence.confine(path, roots)
+        data = evidence.read_bounded(real, core.SETTINGS.max_file_bytes, "the document")
         document = canon.loads_document(data.decode("utf-8"))
     except (evidence.EvidenceRefused, UnicodeDecodeError, ValueError):
         return None
@@ -226,12 +262,12 @@ def _bounded_document(path: str, roots) -> Optional[dict]:
 
 
 def _confined_state_dir(state_dir: str, roots) -> str:
-    real, _root = evidence._confine(state_dir, roots)
+    real, _root = evidence.confine(state_dir, roots)
     if not os.path.isdir(real):
         raise evidence.EvidenceRefused("not-found", "no state directory there")
     # The report opens the state directory's files by name, so a link in it that leads out of the roots
     # would be followed; such a directory is refused whole.
-    real_roots = evidence._roots(roots)
+    real_roots = evidence.evidence_roots(roots)
     with os.scandir(real) as entries:
         for entry in entries:
             if entry.is_symlink() and not any(core.is_contained(os.path.realpath(entry.path), allowed)
@@ -264,7 +300,9 @@ def _deployment(state_dir: str, roots, pins: List[str], flow_sha: str) -> Dict[s
         manifest = pack.get("manifest")
         checked = isinstance(manifest, dict)
         if not checked and pack.get("status") == "unchecked":
-            manifest = _bounded_document(ppt_path + ".manifest.json", roots)
+            from prismpath.hotswap import policy_pack
+            manifest = (policy_pack.read_sealed_manifest(ppt_path) if os.path.exists(ppt_path + policy_pack.SEALED)
+                        else _bounded_document(ppt_path + ".manifest.json", roots))
         manifest = manifest if isinstance(manifest, dict) else {}
         pack = {"ppt": pack.get("ppt", ppt_path), "status": pack.get("status"), "causes": pack.get("causes", []),
                 "key": pack.get("key"), "message": pack.get("message"), "command": pack.get("command"),
@@ -299,7 +337,7 @@ def status(req: StatusReq):
     roots = [proj] + [root for root in core.SETTINGS.evidence_roots if root]
     try:
         evidence.read_pins(req.pins, roots)                   # key files only, never the key itself
-        pin_paths = [evidence._confine(path, roots)[0] for path in req.pins]
+        pin_paths = [evidence.confine(path, roots)[0] for path in req.pins]
         manifest = evidence.manifest_status(real_flow, pin_paths or None, roots)
         deployment = (_deployment(req.state_dir, roots, pin_paths, manifest["flow_sha256"])
                       if req.state_dir else None)

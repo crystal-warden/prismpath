@@ -3,14 +3,26 @@
 """Generate the Rust cause registry from the Python one, so the two cannot drift.
 
     python prismpath/portable/gen_causes_rs.py          writes prismpath-rs/src/causes.rs,
-                                                        conformance/causes.json and
-                                                        formal/Core/Causes.lean
+                                                        conformance/causes.json,
+                                                        formal/Core/Causes.lean, the cFS
+                                                        app's prismpath_app_causes.h, and the
+                                                        marked cause blocks of the Go core
+                                                        and the eBPF header
     python prismpath/portable/gen_causes_rs.py --check  exits 1 if either file is not what the
                                                         registry in prismpath/kernel/causes.py
                                                         produces now
 
+`integrations/cfs/prismpath_app/fsw/inc/prismpath_app_causes.h` holds every (code, name) pair for the cFS app, which
+spells the cause of an operator's refusal in its receipt by name (spec-policy-distribution.md OP3, RC4).
+
 `formal/Core/Causes.lean` holds every (code, name) pair for the verified core's Lean semantics, whose
 theorem `Core.refusal_registered` proves that every refusal the core can produce carries one of them.
+
+`prismpath-go/field_definitions.go` holds the numbers of the causes the Go core's refusals carry, and
+`prismpath-ebpf/ppt_common.h` holds the number of the one cause the loader attests on a hot swap. Each keeps its block
+between a BEGIN GENERATED and an END GENERATED marker line, which this file rewrites and checks. The two lists of
+names below say which registered causes those trees use. Their numbers come from the registry, so a number is never
+typed there by hand.
 
 `prismpath-rs/src/causes.rs` holds every (code, name, class, description) row of
 `prismpath.kernel.causes`, the stop to cause mapping, and the registry hash, all taken from the
@@ -35,7 +47,34 @@ from prismpath.kernel import causes  # noqa: E402
 RUST_OUT = REPO / "prismpath-rs" / "src" / "causes.rs"
 LEAN_OUT = REPO / "formal" / "Core" / "Causes.lean"
 CORPUS_OUT = HERE / "conformance" / "causes.json"
+C_OUT = REPO / "integrations" / "cfs" / "prismpath_app" / "fsw" / "inc" / "prismpath_app_causes.h"
 CLASSES = ("authority", "envelope", "routing", "wire", "state")
+
+GO_OUT = REPO / "prismpath-go" / "field_definitions.go"
+EBPF_OUT = REPO / "prismpath-ebpf" / "ppt_common.h"
+GO_BEGIN = "// BEGIN GENERATED coreCauseCodes (prismpath/portable/gen_causes_rs.py, do not edit)"
+GO_END = "// END GENERATED coreCauseCodes"
+EBPF_BEGIN = "/* BEGIN GENERATED cause defines (prismpath/portable/gen_causes_rs.py, do not edit) */"
+EBPF_END = "/* END GENERATED cause defines */"
+
+# The registered causes the Go core's refusals carry, in registry order. A name that is not registered fails the build.
+GO_CORE_CAUSE_NAMES = (
+    "route:no-matching-edge", "route:contract-violation",
+    "image:unknown-op", "image:unknown-type", "image:field-index-oob",
+    "policy:unreadable", "policy:shape", "policy:not-level-m", "policy:definition", "policy:engine-counter",
+    "policy:kind-mismatch", "policy:rounding", "policy:threshold", "policy:none", "policy:absence-untested",
+    "reading:unreadable", "reading:not-object", "policy:not-canonical", "reading:not-canonical",
+)
+# The eBPF cause defines and the registered cause each one stands for.
+EBPF_CAUSE_DEFINES = (("PPT_CAUSE_MIGRATION_RESET", "state:migration-reset"),)
+
+
+def _shown(path: Path) -> str:
+    """A path relative to the repository when it is inside it, so a message reads the same wherever it is checked out."""
+    try:
+        return str(path.relative_to(REPO))
+    except ValueError:
+        return str(path)
 
 
 def _constant(cause_name: str) -> str:
@@ -49,7 +88,7 @@ def _literal(text: str) -> str:
 
 
 def build_rust() -> str:
-    rows = causes._REGISTRY
+    rows = causes.REGISTRY
     constants = [_constant(row[1]) for row in rows]
     assert len(set(constants)) == len(constants), "two cause names collapse to one Rust constant"
     for _code, _name, cause_class, _description in rows:
@@ -156,7 +195,7 @@ def build_rust() -> str:
 
 
 def build_lean() -> str:
-    rows = causes._REGISTRY
+    rows = causes.REGISTRY
     out = ["-- SPDX-License-Identifier: Apache-2.0",
            "-- Copyright 2026 Crystal Warden Supply Chain Labs LLC",
            "/-!",
@@ -183,6 +222,76 @@ def build_lean() -> str:
     return "\n".join(out)
 
 
+def build_c() -> str:
+    rows = causes.REGISTRY
+    out = ["/* SPDX-License-Identifier: Apache-2.0 */",
+           "/* Copyright 2026 Crystal Warden Supply Chain Labs LLC */",
+           "",
+           "/**",
+           " * @file",
+           " *   The cause registry, for the cFS app: every registered (code, canonical name), in registry order.",
+           " *",
+           " * GENERATED from `prismpath/kernel/causes.py` by `prismpath/portable/gen_causes_rs.py`. Do not edit by hand:",
+           " * `gen_causes_rs.py --check` and integrations/cfs/tests/test_cfs_run.py fail when this file is not what the",
+           " * generator writes now. The app names the cause of an operator's refusal by it (OP3), the escalation's own cause.",
+           " */",
+           "#ifndef PRISMPATH_APP_CAUSES_H",
+           "#define PRISMPATH_APP_CAUSES_H",
+           "",
+           "#include <stdint.h>",
+           "",
+           f"#define PP_CAUSE_REGISTRY_SHA256 \"{causes.registry_sha256()}\"",
+           f"#define PP_CAUSE_REGISTRY_COUNT {len(rows)}",
+           "",
+           "typedef struct",
+           "{",
+           "    uint8_t     Code;",
+           "    const char *Name;",
+           "} PP_CauseRow_t;",
+           "",
+           "static const PP_CauseRow_t k_CauseRegistry[PP_CAUSE_REGISTRY_COUNT] = {"]
+    for cause_code, cause_name, _class, _description in rows:
+        assert cause_name.isascii() and '"' not in cause_name and "\\" not in cause_name and 0 < cause_code < 256
+        out.append(f"    {{{cause_code}, \"{cause_name}\"}},")
+    out += ["};", "", "#endif", ""]
+    return "\n".join(out)
+
+
+def build_go_block() -> str:
+    """The Go core's name to code map, three pairs to a line, which gofmt leaves as written."""
+    pairs = []
+    for cause_name in GO_CORE_CAUSE_NAMES:
+        cause_code = causes.code(cause_name)
+        assert cause_code is not None, f"{cause_name} is in GO_CORE_CAUSE_NAMES and not in the registry"
+        pairs.append(f"{_literal(cause_name)}: {cause_code}")
+    out = [GO_BEGIN,
+           "// coreCauseCodes are the registered causes (prismpath/kernel/causes.py, append only) the core's refusals carry.",
+           "var coreCauseCodes = map[string]int{"]
+    for start in range(0, len(pairs), 3):
+        out.append("\t" + ", ".join(pairs[start:start + 3]) + ",")
+    out += ["}", "", GO_END]
+    return "\n".join(out)
+
+
+def build_ebpf_block() -> str:
+    out = [EBPF_BEGIN]
+    for define, cause_name in EBPF_CAUSE_DEFINES:
+        cause_code = causes.code(cause_name)
+        assert cause_code is not None and 0 < cause_code < 256, f"{cause_name} is not a registered one byte cause"
+        out.append(f"#define {define} {cause_code}")
+    out.append(EBPF_END)
+    return "\n".join(out)
+
+
+def splice_block(text: str, begin: str, end: str, block: str, label: str) -> str:
+    """`text` with the lines from `begin` to `end` replaced by `block`. Both markers must be there exactly once."""
+    if text.count(begin) != 1 or text.count(end) != 1 or text.index(begin) > text.index(end):
+        raise SystemExit(f"{label} needs exactly one line `{begin}` before one line `{end}`")
+    before, rest = text.split(begin, 1)
+    _old, after = rest.split(end, 1)
+    return before + block + after
+
+
 def build_corpus() -> dict:
     return {
         "version": 1,
@@ -191,7 +300,7 @@ def build_corpus() -> dict:
                    "prismpath-rs/tests/test_causes.rs replays this file. Appending a row regenerates it.",
         "registry_sha256": causes.registry_sha256(),
         "registry": [{"code": cause_code, "name": cause_name, "class": cause_class, "description": description}
-                     for cause_code, cause_name, cause_class, description in causes._REGISTRY],
+                     for cause_code, cause_name, cause_class, description in causes.REGISTRY],
         "engine_stop_to_cause": dict(causes.ENGINE_STOP_TO_CAUSE),
         "clean_stops": ["terminal", "waiting"],
         "by_code": [{"code": cause_code, "name": causes.name(cause_code), "class": causes.cause_class(cause_code)}
@@ -212,14 +321,20 @@ def main(argv=None) -> int:
     outputs = [(RUST_OUT, build_rust()), (CORPUS_OUT, corpus_text())]
     if LEAN_OUT.parent.is_dir():       # the Lean development is research only; the product has no formal/ to keep in step
         outputs.append((LEAN_OUT, build_lean()))
+    if C_OUT.parent.is_dir():          # the cFS app is research only too
+        outputs.append((C_OUT, build_c()))
+    if GO_OUT.exists():                # the Go kernel is research only too
+        outputs.append((GO_OUT, splice_block(GO_OUT.read_text(encoding="utf-8"), GO_BEGIN, GO_END, build_go_block(), "the Go core")))
+    if EBPF_OUT.exists():              # and so is the eBPF target
+        outputs.append((EBPF_OUT, splice_block(EBPF_OUT.read_text(encoding="utf-8"), EBPF_BEGIN, EBPF_END, build_ebpf_block(), "the eBPF header")))
     if args.check:
-        stale = [str(path.relative_to(REPO)) for path, text in outputs if not path.exists() or path.read_text(encoding="utf-8") != text]
+        stale = [_shown(path) for path, text in outputs if not path.exists() or path.read_text(encoding="utf-8") != text]
         for path in stale:
             print(f"{path}: not what the Python registry generates now")
         return 1 if stale else 0
     for path, text in outputs:
         path.write_text(text, encoding="utf-8")
-        print(f"wrote {path.relative_to(REPO)}")
+        print(f"wrote {_shown(path)}")
     return 0
 
 

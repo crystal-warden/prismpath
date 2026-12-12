@@ -8,7 +8,7 @@ per-run orphan ref — its git tree is the content-hashed state the gate blessed
 correlate it to the flow node. Progress is then a projection over `git log` (event sourcing), so a
 tamper-evident audit trail and a resume-able done-set come for free from a tool already on the box.
 
-Design (see docs/design/commit-as-state.md):
+Design:
   * NEVER in-tree. The ledger is a SEPARATE bare repo under $XDG_STATE_HOME/prismpath/<flow>.git,
     written entirely via git plumbing (hash-object / write-tree / commit-tree / update-ref) with
     GIT_DIR pinned — so a project's own repo (its refs, index, working tree) is never touched, and
@@ -40,7 +40,7 @@ from prismpath import canon
 # PrismPath-Output-Hash — anchor on that, NOT the commit sha (which is time-dependent once wall-clock is
 # recorded). Tamper-evidence here is against ACCIDENT (a fold over an append-only log); it is NOT a
 # defense against an adversary with filesystem access, who could rewrite the chain and the ref
-# together — anchoring ref heads with OpenTimestamps periodically is the honest upgrade (future work).
+# together. Anchoring ref heads with OpenTimestamps periodically is the upgrade, and `ledger_ots.py` ships it.
 _IDENTITY = {
     "GIT_AUTHOR_NAME": "prismpath", "GIT_AUTHOR_EMAIL": "prismpath@local",
     "GIT_COMMITTER_NAME": "prismpath", "GIT_COMMITTER_EMAIL": "prismpath@local",

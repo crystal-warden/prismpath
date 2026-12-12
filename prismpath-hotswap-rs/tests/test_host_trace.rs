@@ -9,7 +9,11 @@
 mod common;
 
 use common::{corpus, counter_clock, fresh_dir, pack_path, stage};
-use prismpath_hotswap_rs::host::{merkle_root_and_paths, verify, verify_leaf, AuditLog, CommitStep, HostError, PolicyHost};
+use prismpath_hotswap_rs::audit_log::AuditLog;
+use prismpath_hotswap_rs::host::{CommitStep, PolicyHost};
+use prismpath_hotswap_rs::host_audit::{open_audit_with, verify, verify_leaf, HostAudit};
+use prismpath_hotswap_rs::host_io::HostError;
+use prismpath_hotswap_rs::merkle::merkle_root_and_paths;
 use prismpath_hotswap_rs::sha256_hex;
 use prismpath_rs::durable::plain_dumps;
 use serde_json::{json, Value};
@@ -88,7 +92,7 @@ fn fs_op(doc: &Value, state: &Path, packs: &Path, op: &Value) -> Value {
     json!({"done": kind})
 }
 
-fn verify_report(log: &AuditLog) -> Value {
+fn verify_report(log: &std::sync::Mutex<AuditLog>) -> Value {
     let persisted = match log.verify_persisted() {
         Ok(persisted) => persisted,
         Err(error) => return error_value(&error),
@@ -173,8 +177,7 @@ fn run_case(doc: &Value, case: &Value, work: &Path) -> (Vec<Value>, Value, Value
             "verify" => verify_report(&live().audit),
             "verify_prefix" => {
                 let leaves = live().audit.leaves()[..op["count"].as_u64().unwrap() as usize].to_vec();
-                let (root_hex, paths) = merkle_root_and_paths(&leaves);
-                let root_hex = root_hex.unwrap_or_default();
+                let (root_hex, paths) = merkle_root_and_paths(&leaves).expect("the log's leaves are hashes");
                 json!({
                     "root": root_hex,
                     "proofs": paths.iter().map(|path| json!({"path": path.iter().map(|(side, hash)| json!([side.to_string(), hash])).collect::<Vec<_>>(), "peaks": [root_hex]})).collect::<Vec<_>>(),
@@ -200,7 +203,7 @@ fn run_case(doc: &Value, case: &Value, work: &Path) -> (Vec<Value>, Value, Value
     }
     let log_path = state.join("swaps.log");
     let final_report = if log_path.is_file() {
-        let log = AuditLog::open_with(log_path.to_str().unwrap(), counter_clock(doc)).unwrap();
+        let log = open_audit_with(log_path.to_str().unwrap(), counter_clock(doc)).unwrap();
         let mut report = verify_report(&log);
         report["events"] = json!(log.events());
         report["leaves"] = json!(log.leaves());
@@ -217,7 +220,14 @@ fn every_host_trace_case_replays_byte_identically() {
     let cases = doc["cases"].as_array().unwrap();
     assert!(cases.len() >= 30, "the corpus is not the one this test was written against");
     let mut operations = 0;
+    let mut replayed = 0;
     for case in cases {
+        // a case marked dev_build is a dev build's (spec-policy-distribution.md, D2), replayed only with the
+        // `dev-hatches` feature, and every other case only without it
+        if case["dev_build"].as_bool().unwrap_or(false) != prismpath_hotswap_rs::dist::DEV_BUILD {
+            continue;
+        }
+        replayed += 1;
         let name = case["name"].as_str().unwrap();
         let work = fresh_dir(name);
         let (results, final_report, files) = run_case(&doc, case, &work);
@@ -231,7 +241,8 @@ fn every_host_trace_case_replays_byte_identically() {
         assert_eq!(canon(&final_report), canon(&expect["final"]), "{name}: persisted log (events, leaves, root, skipped)");
         assert_eq!(canon(&files), canon(&expect["files"]), "{name}: state directory files");
     }
-    eprintln!("host trace: {}/{} cases, {operations} operations replayed byte identical to Python", cases.len(), cases.len());
+    assert!(replayed >= 2, "{replayed} cases for this build");
+    eprintln!("host trace: {replayed}/{} cases, {operations} operations replayed byte identical to Python", cases.len());
 }
 
 /// The corpus must keep exercising what it exists to pin; a regeneration that drops a branch fails here.
@@ -287,13 +298,20 @@ fn the_corpus_covers_the_protocol() {
     }
 }
 
+/// A leaf that is not hex is refused, where the host once hashed it as an empty leaf.
+#[test]
+fn a_leaf_that_is_not_hex_is_refused_not_hashed_as_empty() {
+    let good = sha256_hex(b"leaf");
+    assert!(merkle_root_and_paths(&[good.clone(), "not hex".to_string()]).is_err());
+    assert!(merkle_root_and_paths(&[good, "abc".to_string()]).is_err());
+}
+
 /// Merkle proofs verify for every size of tree, in the way `audit_log.verify` checks them.
 #[test]
 fn merkle_proofs_verify_for_every_tree_size() {
     for count in 1..=17usize {
         let leaves: Vec<String> = (0..count).map(|index| sha256_hex(format!("leaf {index}").as_bytes())).collect();
-        let (root, paths) = merkle_root_and_paths(&leaves);
-        let root = root.unwrap();
+        let (root, paths) = merkle_root_and_paths(&leaves).unwrap();
         for (leaf, path) in leaves.iter().zip(&paths) {
             assert!(verify_leaf(leaf, path, &root), "{count} leaves");
             assert!(!verify_leaf(&sha256_hex(b"other"), path, &root), "{count} leaves, wrong leaf");

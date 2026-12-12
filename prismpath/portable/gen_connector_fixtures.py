@@ -1,21 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Crystal Warden Supply Chain Labs LLC
-"""Freeze cross-language CONNECTOR-SDK + COMPOSITION fixtures — hashes, the flattened prompt
+"""Freeze cross-language CONNECTOR-SDK + COMPOSITION fixtures, hashes, the flattened prompt
 surface, the attestation manifest, and a spawn/join fan-out run through the reference
-`checkpoint.resume(event=...)` path — so the Rust port is measured, not asserted.
+`checkpoint.resume(event=...)` path, so the Rust port is measured, not asserted.
 
     python prismpath/portable/gen_connector_fixtures.py  ->  conformance/connector.json
 """
 from __future__ import annotations
 
-import hashlib
 import json
-import sys
 import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent.parent))
 
 from prismpath.workers.connector import BaseConnector, PayloadFlattener   # noqa: E402
 from prismpath.ledgers.checkpoint import run_durable, resume, load_checkpoint  # noqa: E402
@@ -86,7 +83,7 @@ def _scripted(script):
     return agent
 
 
-def main() -> int:
+def render() -> str:
     conn = _Echo()
 
     hashes = [{"data": payload,
@@ -129,15 +126,15 @@ def main() -> int:
     att["manifest_hash"] = canon.manifest_hash(att)
 
     # ---- join-policy grid: the composer's REAL threshold/event functions, frozen ----
-    from prismpath.workers.composer import _join_event, _quorum_threshold
+    from prismpath.workers.composer import join_event, quorum_threshold
     join_grid = []
     for join in ["all_done", "any", "quorum:2", "quorum:0.6", "quorum:5", "quorum:oops"]:
         for done in ([True, True, True], [True, True, False], [True, False, False],
                      [False, False, False], [True], [False]):
             join_grid.append({
                 "join": join, "done": done,
-                "threshold": _quorum_threshold(join, len(done)) if join.startswith("quorum") else None,
-                "event": _join_event({"join": join}, list(done)),
+                "threshold": quorum_threshold(join, len(done)) if join.startswith("quorum") else None,
+                "event": join_event({"join": join}, list(done)),
             })
 
     # ---- spawn/join fan-out through the reference resume(event=...) path ----
@@ -191,8 +188,12 @@ def main() -> int:
                    "items": items, "suspended": suspended, "children": children,
                    "final": final},
     }
-    OUT.write_text(json.dumps(doc, indent=1, sort_keys=True) + "\n")
-    print(f"wrote {OUT}  ({len(hashes)} hash, {len(prompts)} prompt, 1 fan-out)")
+    return json.dumps(doc, indent=1, sort_keys=True) + "\n"
+
+
+def main() -> int:
+    OUT.write_text(render())
+    print(f"wrote {OUT}")
     return 0
 
 

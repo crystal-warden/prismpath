@@ -27,6 +27,7 @@ positives** on real flows.
 from __future__ import annotations
 
 import ast
+import re
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
@@ -55,22 +56,22 @@ class Finding:
 # string; they return conservative answers - "unknown" collapses to "no finding".
 # --------------------------------------------------------------------------------------
 
-_parse = predicates.expr_ast          # shared with level_m and model_check (predicates.expr_ast)
+parse = predicates.expr_ast          # shared with level_m and model_check (predicates.expr_ast)
 
 
 def _is_always_true(cond: str) -> bool:
     """True only when the condition ALWAYS matches: a catch-all keyword, or a truthy constant."""
     if not predicates.is_deterministic(cond):
         return False
-    expr = predicates._expr_of(cond).lower()
+    expr = predicates.expr_of(cond).lower()
     if expr in predicates.ALWAYS:
         return True
-    node = _parse(cond)
+    node = parse(cond)
     return isinstance(node, ast.Constant) and bool(node.value)
 
 
 def _references_visits(cond: str) -> bool:
-    node = _parse(cond)
+    node = parse(cond)
     if node is None:
         return False
     return any(isinstance(descendant, ast.Name) and descendant.id == "visits"
@@ -80,7 +81,7 @@ def _references_visits(cond: str) -> bool:
 def _negates(first_condition: str, second_condition: str) -> bool:
     """True if deterministic conditions `a` and `b` are exact logical negations: the common
     `X` / `not X` (and comparison-operator) pairs that make a two-way branch exhaustive."""
-    na, nb = _parse(first_condition), _parse(second_condition)
+    na, nb = parse(first_condition), parse(second_condition)
     if na is None or nb is None:
         return False
 
@@ -139,7 +140,7 @@ def _is_always_false(cond: str) -> bool:
     """True when the condition can NEVER match: a falsy constant, or a conjunction with a
     single-variable interval contradiction (e.g. `visits < 4 and visits > 10`). The literal
     `false`/`never` keyword is a deliberate edge-disable and is NOT reported here."""
-    node = _parse(cond)
+    node = parse(cond)
     if node is None:
         return False
     if isinstance(node, ast.Constant):
@@ -185,7 +186,7 @@ def _is_always_false(cond: str) -> bool:
 # Graph helpers
 # --------------------------------------------------------------------------------------
 
-_reachable = parser_mod.reachable     # graph traversal lives in the parser
+reachable = parser_mod.reachable     # graph traversal lives in the parser
 
 
 def _upstream_nodes(graph, node_name: str) -> set:
@@ -203,7 +204,7 @@ def _upstream_nodes(graph, node_name: str) -> set:
             if parent not in seen:
                 seen.add(parent)
                 stack.append(parent)
-    reach = _reachable(graph)
+    reach = reachable(graph)
     return seen & reach
 
 
@@ -236,17 +237,17 @@ def _sccs(graph) -> List[set]:
             edges = graph.nodes[node_name].edges
             descended = False
             while edge_pos < len(edges):
-                target = edges[edge_pos][0]
+                edge_node = edges[edge_pos][0]
                 edge_pos += 1
-                if target not in graph.nodes:
+                if edge_node not in graph.nodes:
                     continue
-                if target not in index:
+                if edge_node not in index:
                     work[-1] = (node_name, edge_pos)
-                    work.append((target, 0))
+                    work.append((edge_node, 0))
                     descended = True
                     break
-                if onstack.get(target):
-                    low[node_name] = min(low[node_name], index[target])
+                if onstack.get(edge_node):
+                    low[node_name] = min(low[node_name], index[edge_node])
             if descended:
                 continue
             work.pop()
@@ -281,10 +282,10 @@ def _check_structure(graph) -> List[Finding]:
         out.append(Finding("error", "undefined-start", None,
                            f"start node '{graph.start}' is not defined"))
     for name, node_obj in graph.nodes.items():
-        for target, condition in node_obj.edges:
-            if target not in graph.nodes:
+        for edge_node, condition in node_obj.edges:
+            if edge_node not in graph.nodes:
                 out.append(Finding("error", "undefined-target", name,
-                                   f"edge -> '{target}' points at an undefined node"))
+                                   f"edge -> '{edge_node}' points at an undefined node"))
             for problem in predicates.check_predicate(condition):
                 out.append(Finding("error", "unsafe-predicate", name, problem))
     return out
@@ -293,7 +294,7 @@ def _check_structure(graph) -> List[Finding]:
 def _check_reachability(graph) -> List[Finding]:
     if graph.start not in graph.nodes:
         return []
-    reach = _reachable(graph)
+    reach = reachable(graph)
     out = [Finding("warning", "unreachable-node", name,
                    "node is unreachable from the start node")
            for name in graph.nodes if name not in reach]
@@ -311,8 +312,8 @@ def _check_stuck(graph) -> List[Finding]:
     for name, node_obj in graph.nodes.items():
         if node_obj.terminal:
             continue
-        det = [(target, condition) for target, condition in node_obj.edges if predicates.is_deterministic(condition)]
-        sem = [(target, condition) for target, condition in node_obj.edges if predicates.is_semantic(condition)]
+        det = [(edge_node, condition) for edge_node, condition in node_obj.edges if predicates.is_deterministic(condition)]
+        sem = [(edge_node, condition) for edge_node, condition in node_obj.edges if predicates.is_semantic(condition)]
         if sem or not det:
             continue  # a semantic edge always routes; a no-edge node is terminal
         if any(_is_always_true(condition) for _, condition in det):
@@ -333,11 +334,11 @@ def _check_shadowing(graph) -> List[Finding]:
     deterministic edge makes every later deterministic edge - and ALL semantic edges - dead."""
     out: List[Finding] = []
     for name, node_obj in graph.nodes.items():
-        det = [(earlier, target, condition) for earlier, (target, condition) in enumerate(node_obj.edges) if predicates.is_deterministic(condition)]
+        det = [(earlier, edge_node, condition) for earlier, (edge_node, condition) in enumerate(node_obj.edges) if predicates.is_deterministic(condition)]
         first_true = next((earlier for (earlier, _target, condition) in det if _is_always_true(condition)), None)
         if first_true is None:
             continue
-        for later, (target, condition) in enumerate(node_obj.edges):
+        for later, (edge_node, condition) in enumerate(node_obj.edges):
             if later == first_true:
                 continue
             # error/event edges route on their OWN tiers (a raise / a delivered event), so a
@@ -348,11 +349,11 @@ def _check_shadowing(graph) -> List[Finding]:
             is_det = predicates.is_deterministic(condition)
             if is_det and later > first_true:
                 out.append(Finding("warning", "shadowed-edge", name,
-                                   f"edge -> '{target}' is unreachable: an earlier catch-all edge "
+                                   f"edge -> '{edge_node}' is unreachable: an earlier catch-all edge "
                                    f"always matches first"))
             elif not is_det:
                 out.append(Finding("warning", "shadowed-edge", name,
-                                   f"semantic edge -> '{target}' is unreachable: a deterministic "
+                                   f"semantic edge -> '{edge_node}' is unreachable: a deterministic "
                                    f"catch-all on this node always matches first"))
     return out
 
@@ -364,14 +365,14 @@ def _check_error_shadowing(graph) -> List[Finding]:
     first-match hazard as a deterministic catch-all, in the error tier."""
     out: List[Finding] = []
     for name, node_obj in graph.nodes.items():
-        err = [(earlier, target, condition) for earlier, (target, condition) in enumerate(node_obj.edges) if predicates.is_error(condition)]
+        err = [(earlier, edge_node, condition) for earlier, (edge_node, condition) in enumerate(node_obj.edges) if predicates.is_error(condition)]
         first_bare = next((earlier for (earlier, _target, condition) in err if not predicates.error_expr(condition)), None)
         if first_bare is None:
             continue
-        for later, target, condition in err:
+        for later, edge_node, condition in err:
             if later > first_bare:
                 out.append(Finding("warning", "shadowed-error-edge", name,
-                                   f"error edge -> '{target}' is unreachable: an earlier unconditional "
+                                   f"error edge -> '{edge_node}' is unreachable: an earlier unconditional "
                                    f"`on error` always matches first - order `on error when …` edges "
                                    f"before the bare `on error` catch-all"))
     return out
@@ -381,20 +382,20 @@ def _check_event_shadowing(graph) -> List[Finding]:
     """Event edges resume on a delivered signal, first-match-wins by event name (the engine's
     `eventTarget` returns the first `on event <name>` edge). Two edges on one node awaiting the SAME
     event make the second unreachable - the same first-match hazard as a deterministic catch-all or a
-    bare `on error`, in the event tier. (Surfaced by the Journeyman cross-kernel comparison.)"""
+    bare `on error`, in the event tier. (Surfaced by a cross-kernel comparison.)"""
     out: List[Finding] = []
     for name, node_obj in graph.nodes.items():
         seen: Dict[str, str] = {}
-        for target, condition in node_obj.edges:
+        for edge_node, condition in node_obj.edges:
             if not predicates.is_event(condition):
                 continue
             ev = predicates.event_name(condition)
             if ev in seen:
                 out.append(Finding("warning", "shadowed-event-edge", name,
-                                   f"event edge -> '{target}' is unreachable: an earlier edge on this "
+                                   f"event edge -> '{edge_node}' is unreachable: an earlier edge on this "
                                    f"node already awaits '{ev}' (first-match-wins)"))
             else:
-                seen[ev] = target
+                seen[ev] = edge_node
     return out
 
 
@@ -418,10 +419,10 @@ def _check_cycles(graph) -> List[Finding]:
 def _check_dead_and_dup(graph) -> List[Finding]:
     out: List[Finding] = []
     for name, node_obj in graph.nodes.items():
-        for target, condition in node_obj.edges:
+        for edge_node, condition in node_obj.edges:
             if _is_always_false(condition):
                 out.append(Finding("warning", "always-false-edge", name,
-                                   f"edge -> '{target}' has a condition that is always false "
+                                   f"edge -> '{edge_node}' has a condition that is always false "
                                    f"(dead edge): {condition!r}"))
         sem = [condition for _target, condition in node_obj.edges if predicates.is_semantic(condition)]
         seen = set()
@@ -558,11 +559,11 @@ def _check_field_only(graph) -> List[Finding]:
     for name, node in graph.nodes.items():
         if "field_only" not in node.annotations:
             continue
-        for target, condition in node.edges:
+        for edge_node, condition in node.edges:
             if predicates.is_semantic(condition):
                 out.append(Finding("error", "field-only-violation", name,
                                    f"`@field_only` node routes on RAW TEXT via a semantic edge -> "
-                                   f"{target!r} ({condition!r}); field-only nodes may route only on declared "
+                                   f"{edge_node!r} ({condition!r}); field-only nodes may route only on declared "
                                    f"structured fields (`when`/error/event edges)"))
         if contract.declared_emits(node) is None:
             out.append(Finding("error", "field-only-violation", name,
@@ -632,7 +633,7 @@ def _check_spiral_profile(graph) -> List[Finding]:
         return []
     out: List[Finding] = []
     for name, node_obj in graph.nodes.items():
-        det = [(target, condition) for target, condition in node_obj.edges if predicates.is_deterministic(condition)]
+        det = [(edge_node, condition) for edge_node, condition in node_obj.edges if predicates.is_deterministic(condition)]
         if not det:
             continue                                     # terminal or host-tier node: nothing packed
         baselines = [index for index, (_target, condition) in enumerate(det) if _is_always_true(condition)]
@@ -761,7 +762,7 @@ def analyze(graph) -> List[Finding]:
 
 
 def _has_reachable_terminal(graph) -> bool:
-    reach = _reachable(graph)
+    reach = reachable(graph)
     return any(graph.nodes[node_name].terminal for node_name in reach if node_name in graph.nodes)
 
 
@@ -789,7 +790,7 @@ def _child_emitted_types(graph) -> Dict[str, str]:
     return out
 
 
-def analyze_composition(graph, flow_path) -> List[Finding]:
+def analyze_composition(graph, flow_path, files=None) -> List[Finding]:
     """Cross-FLOW-BOUNDARY checks for `@spawn` nodes (roadmap item #4, hard part 2). Unlike the pure
     `analyze()`, these do I/O - they resolve the child flow path (relative to `flow_path`'s dir), parse
     it, and reason across the two documents:
@@ -800,22 +801,22 @@ def analyze_composition(graph, flow_path) -> List[Finding]:
         `@emits` declarations, so the composition contract is checkable across the boundary.
     Composition is the stress test of the data-not-code thesis: the whole call tree is inspectable
     statically, no run required."""
-    import os
-    from prismpath.kernel.parser import parse_file
+    if files is None:
+        raise TypeError("analyze_composition requires a file reader; call prismpath.flow_files or pass files=")
     out: List[Finding] = []
-    base = os.path.dirname(os.path.abspath(os.fspath(flow_path)))
+    base = files.abspath(flow_path)
     for name, node_obj in graph.nodes.items():
         spawn = node_obj.annotations.get("spawn")
         if spawn is None or not spawn.get("child"):
             continue
         child = spawn["child"]
-        cpath = child if os.path.isabs(child) else os.path.normpath(os.path.join(base, child))
-        if not os.path.exists(cpath):
+        cpath = files.child_path(base, child)
+        if not files.exists(cpath):
             out.append(Finding("error", "spawn-missing-child", name,
                                f"`@spawn(child={child!r})` does not resolve to a file ({cpath})"))
             continue
         try:
-            child_graph = parse_file(cpath)
+            child_graph = files.parse(cpath)
         except Exception as exc:                        # noqa: BLE001
             out.append(Finding("error", "spawn-child-unparseable", name,
                                f"child flow {child!r} failed to parse: {exc}"))
@@ -861,50 +862,50 @@ def portability(graph) -> List[Finding]:
     "warning" - a semantic edge is perfectly legal in the full engine; it only excludes the
     flow from the ML-free subset). Empty list == the flow is portable."""
     out: List[Finding] = []
-    reach = _reachable(graph)
+    reach = reachable(graph)
     for name in sorted(reach):
         node_obj = graph.nodes.get(name)
         if node_obj is None:
             continue
-        for target, condition in node_obj.edges:
+        for edge_node, condition in node_obj.edges:
             if predicates.is_semantic(condition):
                 out.append(Finding("warning", "not-portable-edge", name,
-                                   f"semantic edge -> {target!r} ({condition!r}) needs the embedding/LLM tier; "
+                                   f"semantic edge -> {edge_node!r} ({condition!r}) needs the embedding/LLM tier; "
                                    f"rewrite as a `when <field …>` predicate (see @emits/@field_only) "
                                    f"to keep the flow in the ML-free portable subset"))
     return out
 
 
-def portability_tree(graph, flow_path, _seen=None) -> List[Finding]:
+def portability_tree(graph, flow_path, _seen=None, files=None) -> List[Finding]:
     """`portability` across the WHOLE composition tree: this flow plus, recursively, every
     `@spawn` child (a portable parent spawning a non-portable child is not portable). Missing/
     unparseable children are already errors in `analyze_composition`, so here they're skipped;
     cyclic compositions are visited once (guarded), not looped."""
-    import os
-    from prismpath.kernel.parser import parse_file
+    if files is None:
+        raise TypeError("portability_tree requires a file reader; call prismpath.flow_files or pass files=")
     _seen = _seen or set()
-    ap = os.path.abspath(os.fspath(flow_path))
+    ap = files.abspath(flow_path)
     if ap in _seen:
         return []
     _seen = _seen | {ap}
     out = list(portability(graph))
-    base = os.path.dirname(ap)
+    base = ap
     for name, node_obj in graph.nodes.items():
         spawn = node_obj.annotations.get("spawn")
         if spawn is None or not spawn.get("child"):
             continue
         child = spawn["child"]
-        cpath = child if os.path.isabs(child) else os.path.normpath(os.path.join(base, child))
+        cpath = files.child_path(base, child)
         try:
-            child_graph = parse_file(cpath)
+            child_graph = files.parse(cpath)
         except Exception:                             # noqa: BLE001 - analyze_composition owns this error
             continue
-        for finding in portability_tree(child_graph, cpath, _seen):
+        for finding in portability_tree(child_graph, cpath, _seen, files):
             out.append(Finding(finding.severity, finding.code, f"{child}:{finding.node}" if finding.node else child, finding.message))
     return out
 
 
-def portability_tier(graph, flow_path) -> dict:
+def portability_tier(graph, flow_path, files=None) -> dict:
     """Stratify portability into the three deployment TIERS (a lint-computable flow property):
 
       * **P0** - every reachable edge is decidable (when/error/event). Zero ML: runs on the
@@ -922,33 +923,25 @@ def portability_tier(graph, flow_path) -> dict:
     reasons it was. `level_m` marks the compile-to-hardware subset (SPEC §7):
     a P0 flow whose deterministic edges are all in the match-action fragment (§4.3). Decidable
     from the document + its sidecar lock - no model, no execution."""
-    reach = _reachable(graph)
+    if files is None:
+        raise TypeError("portability_tier requires a file reader; call prismpath.flow_files or pass files=")
+    reach = reachable(graph)
     semantic = []
     for name in sorted(reach):
         node_obj = graph.nodes.get(name)
         if node_obj is None:
             continue
-        for target, condition in node_obj.edges:
+        for edge_node, condition in node_obj.edges:
             if predicates.is_semantic(condition):
-                semantic.append((name, target, condition))
+                semantic.append((name, edge_node, condition))
     lm_all, _lm_bad = level_m.flow_level_m(graph)
     if not semantic:
         return {"tier": "P0", "semantic_edges": [], "unlocked": [], "lock": None,
                 "lock_error": None, "level_m": lm_all}
-    import os
-    from prismpath.routing import lockfile as _lf
-    lp = _lf.lock_path(flow_path)
-    locked_conds = set()
-    lock_found = None
-    lock_error = None
-    if os.path.exists(lp):
-        try:
-            locked_conds = set(_lf.load_lock(lp).get("conditions", {}))
-            lock_found = lp
-        except Exception as exc:                      # noqa: BLE001 - unreadable lock == no lock
-            # the tier still degrades to P2, but a lock that is present and broken is not the same
-            # answer as no lock at all, so the reason travels with the verdict for the operator
-            lock_error = f"{lp}: {exc}"
+    # the reader answers with the conditions the lockfile pins, the lock's path when it read, and the reason when a
+    # lock is present and broken: the tier degrades to P2 either way, but that is not the same answer as no lock at
+    # all, so the reason travels with the verdict for the operator
+    locked_conds, lock_found, lock_error = files.lock_conditions(flow_path)
     unlocked = sorted({condition for _, _, condition in semantic if condition not in locked_conds})
     tier = "P1" if lock_found and not unlocked else "P2"
     return {"tier": tier, "semantic_edges": semantic, "unlocked": unlocked, "lock": lock_found,
@@ -956,32 +949,32 @@ def portability_tier(graph, flow_path) -> dict:
             "level_m": False}       # Level M is a within-P0 stratum (SPEC §7)
 
 
-def portability_tier_tree(graph, flow_path, _seen=None) -> dict:
+def portability_tier_tree(graph, flow_path, _seen=None, files=None) -> dict:
     """The tier of a WHOLE composition tree: the max (worst) tier across this flow and,
     recursively, every `@spawn` child - a P0 parent spawning a P2 child deploys as P2. Returns
     {tier, flows: {path_or_ref: per-flow tier dict}}. Cycle-guarded like portability_tree."""
-    import os
-    from prismpath.kernel.parser import parse_file
+    if files is None:
+        raise TypeError("portability_tier_tree requires a file reader; call prismpath.flow_files or pass files=")
     order = {"P0": 0, "P1": 1, "P2": 2}
     _seen = _seen or set()
-    ap = os.path.abspath(os.fspath(flow_path))
+    ap = files.abspath(flow_path)
     if ap in _seen:
         return {"tier": "P0", "flows": {}}
     _seen = _seen | {ap}
-    mine = portability_tier(graph, flow_path)
-    flows = {os.fspath(flow_path): mine}
+    mine = portability_tier(graph, flow_path, files)
+    flows = {files.text(flow_path): mine}
     worst = mine["tier"]
     for name, node_obj in graph.nodes.items():
         spawn = node_obj.annotations.get("spawn")
         if spawn is None or not spawn.get("child"):
             continue
         child = spawn["child"]
-        cpath = child if os.path.isabs(child) else os.path.normpath(os.path.join(os.path.dirname(ap), child))
+        cpath = files.child_path(ap, child)
         try:
-            child_graph = parse_file(cpath)
+            child_graph = files.parse(cpath)
         except Exception:                             # noqa: BLE001 - analyze_composition owns this error
             continue
-        sub = portability_tier_tree(child_graph, cpath, _seen)
+        sub = portability_tier_tree(child_graph, cpath, _seen, files)
         flows.update(sub["flows"])
         if order[sub["tier"]] > order[worst]:
             worst = sub["tier"]
@@ -993,3 +986,42 @@ def errors(graph) -> list:
     parser stopped importing the analyzer: `node 'x': message` or the bare message."""
     return [f"node '{finding.node}': {finding.message}" if finding.node else finding.message
             for finding in analyze(graph) if finding.severity == "error"]
+
+
+# --------------------------------------------------------------------------------------
+# Authoring slips the parser accepts silently (`validate` only). A front matter key no reader knows is kept
+# in `graph.meta` and changes nothing, and a line that starts with `->` but is not an edge is prose. Both
+# are usually a typo (`strat: x`, `-> fix when ...` with no colon), so validate warns. They are kept out of
+# `analyze` because its findings are the cross language conformance surface.
+# --------------------------------------------------------------------------------------
+
+# The front matter keys a reader of a flow acts on: the parser (`name`, `start`, `field.<name>`), the
+# profiles checked above (`packing`, `refresh_*`, `stateful`, `safe`, `migration`), and two labels that
+# shipped flows carry for the reader (`description`, `version`).
+KNOWN_FRONT_KEYS = ("name", "start", "description", "version", "packing", "stateful", "safe", "migration",
+                    "refresh_keyframe_ms", "refresh_stale_ms")
+_ARROW_PROSE = re.compile(r"^\s*-?\s*->")
+
+
+def analyze_authoring(graph) -> List[Finding]:
+    """Warnings for a front matter key no reader acts on and for prose that starts like an edge."""
+    import difflib
+    out: List[Finding] = []
+    for key in graph.meta:
+        if key in KNOWN_FRONT_KEYS or key.startswith("field."):
+            continue
+        near = difflib.get_close_matches(key, KNOWN_FRONT_KEYS, n=1, cutoff=0.7)
+        hint = f" Did you mean `{near[0]}`?" if near else ""
+        out.append(Finding("warning", "unknown-front-matter-key", None,
+                           f"`{key}` is not a front matter key PrismPath reads, so it changes nothing.{hint}"))
+    for node_name, node in graph.nodes.items():
+        for line in node.instruction.splitlines():
+            if _ARROW_PROSE.match(line):
+                out.append(Finding("warning", "arrow-in-prose", node_name,
+                                   f"`{line.strip()}` starts like an edge but is not one, so it is prose. An edge "
+                                   f"is `-> target: condition` with a colon after the target."))
+    return out
+
+# The old private names stay importable. Patching one of them does not reach this module's own readers.
+_parse = parse
+_reachable = reachable

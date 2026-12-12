@@ -12,24 +12,36 @@ definition lives in [SPEC.md](../../SPEC.md); read both before extending.
 
 ```markdown
 ---
-name: bugfix          # optional label
-start: triage         # optional; defaults to the first node
+name: bugfix
+start: triage
 ---
 
-## triage                                   # a NODE (heading -> node name, lowercased,
-Read the bug report and decide what to do.  # spaces->underscores). Prose = the node's
--> implement: the root cause is clear       # INSTRUCTION handed to the worker.
--> gather_info: more information is needed   # EDGES: `-> target: condition`
+## triage
+Read the bug report and decide what to do.
+-> implement: the root cause is clear
+-> gather_info: more information is needed
 -> close: it is a duplicate or invalid
 
-## done                # a node with NO edges is TERMINAL (the run ends here)
+## implement
+Fix the bug.
+-> done: always
+
+## gather_info
+Ask the reporter for the missing details, then stop until they answer.
+
+## close
+Close the report.
+
+## done
 Summarize and finish.
 ```
 
+- **Front matter** = the block between the two `---` lines. `name` is an optional label and `start`
+  defaults to the first node. There are no comments here, so text after a `#` is part of the value.
 - **Node** = `## Heading`. Name is normalized (`Write Code` → `write_code`). Body until the next
-  heading (minus edge lines) is the instruction.
-- **Edge** = a line `-> target: condition`. `target` must be a defined node.
-- **Terminal node** = a node with zero edges. Reaching one stops the run (`stopped="terminal"`).
+  heading (minus edge lines) is the instruction, the prose handed to the worker.
+- **Edge** = a line `-> node: condition`. The node it leads to must be defined.
+- **Terminal node** = a node with zero edges, like `done`. Reaching one stops the run (`stopped="terminal"`).
 
 ---
 
@@ -250,7 +262,7 @@ trimmed; `_outcomes` is last-write-per-node and already bounded by the node coun
 (`transcript=lots`, `transcript=0`) raises at run start, a declared bound that silently didn't bind
 would be worse than none. Programmatic callers can override with `run(..., max_transcript=N)`.
 
-### Fan out & sub-flow composition (`@spawn`, `prismpath.composer`)
+### Fan out & sub-flow composition (`@spawn`, `prismpath.workers.composer`)
 
 Parallelism without impurity: a **fan out node** spawns one durable child run per item and waits for
 them to finish. Fan-in *semantics* live in the document (event edges); concurrency *mechanics* live in
@@ -282,7 +294,7 @@ compiled clean.
   `timeout_s`: the ordinary scheduler delivers `on timeout` if the join never completes.
 - **Sub flow composition is the N=1 case**: a single child is a fan out over a one item list; identical
   code path.
-- **The harness** `prismpath.composer.advance_fanouts(worker)` (CLI: `prismpath compose`) is a restartable
+- **The harness** `prismpath.workers.composer.advance_fanouts(worker)` (CLI: `prismpath compose`) is a restartable
   scan, exactly like the timeout scanner: it spawns each child under a **deterministic** id
   (`parent.node.item_id`, no timestamp/randomness), so a re-scan re-attaches to existing children and
   **never double-spawns**; when the join is ready it aggregates the children into
@@ -328,7 +340,7 @@ explicit `choose`) applies it. So the UI decision and the execution are decouple
 needs the flow's worker. Backing calls: `checkpoint.list_queue()` and `record_decision()`; every
 decision is logged to the Mission Control audit.
 
-### The git Flow Ledger (`prismpath.ledger`): proof commits, opt in
+### The git Flow Ledger (`prismpath.ledgers.ledger`): proof commits, opt in
 
 Where the checkpoint makes a run *resumable*, the **Flow Ledger** makes each gate green unit a
 durable, content addressed **proof**. Behind `SPRINT_LEDGER=1`, every unit the sprint marks done
@@ -391,7 +403,7 @@ never double-appends. Reference: `prismpath/flows/wazuh_triage.md` (`SPRINT_LEDG
 ## 6a. What `validate` / `lint` guarantee: "your flow compiles"
 
 Because the flow *is* the graph (a Markdown file, not code), the whole control structure can be
-checked statically. `prismpath.analysis.analyze(graph)` runs every **decidable** check (no model, no
+checked statically. `prismpath.kernel.analysis.analyze(graph)` runs every **decidable** check (no model, no
 embeddings, no execution) and returns `Finding(severity, code, node, message)`:
 
 | code | severity | catches |
@@ -480,7 +492,7 @@ outcome. `lint` can require every node to carry an error path if you want failur
   history exists: 95.3% at 360 calls/1k on the N=300 suite (`benchmark/hybrid_sweep.py`); derive
   the margin with `prismpath calibrate` rather than hand-picking a constant).
 
-### The routing lockfile: reproducible semantic routing (`prismpath.lockfile`)
+### The routing lockfile: reproducible semantic routing (`prismpath.routing.lockfile`)
 
 Semantic routing is a function of the embedder's exact numerics: a model update, a different ONNX
 build, even hardware float differences can shift a margin across δ and change routing with **no diff
@@ -532,10 +544,21 @@ in per flow, and only when **all three** hold:
    only the *stable* alert fields, not the volatile 24-hour context: a scoping choice that
    trades context-sensitivity for cache stability. Make that choice explicitly.)
 
-Operational caveats: entries never expire and the corpus grows without bound: reseed to reset
-(TTL/invalidation is future work). Before enabling, replay your real stream
-(`measure_prefilter.py` is the template) and look at both cold-start and steady-state hit
-rates; if they're low, don't ship it.
+Operational caveats: an entry is reused only while it is younger than the time to live and was
+decided under the policy in force. Otherwise the lookup is a miss, the call is made again, and the
+new verdict replaces the old one. A corpus holds at most a fixed number of entries, and the least
+recently used one is removed when it is full. The similarity bound for a hit is unchanged.
+
+| Setting | Argument | Environment | Default |
+|---|---|---|---|
+| Time to live in seconds | `ttl_seconds` | `PREFILTER_TTL_SECONDS` | 604800 (one week); `0` turns expiry off |
+| Largest corpus | `max_entries` | `PREFILTER_MAX_ENTRIES` | 10000 |
+
+Pass `policy_hash` to `lookup()` and `learn()`. A different hash always invalidates, whatever the
+time to live, and an entry that records no policy is not reused once one is in force. A corpus
+saved before entries carried a time reads as expired and is decided again. Before enabling, replay
+your real stream (`measure_prefilter.py` is the template) and look at both cold-start and
+steady-state hit rates; if they're low, don't ship it.
 
 ---
 

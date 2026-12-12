@@ -42,193 +42,42 @@
 //! next swap or rollback. [`PolicyHost::set_commit_hook`] is the fault injection point the crash tests
 //! use: it runs before each step and an error stands for a process that died there.
 //!
+//! # Distribution
+//!
+//! [`PolicyHost::install_verified`] is the commit half of a swap alone, for an image every check already
+//! passed: the distribution enforcement point (`dist::pep`) installs a committed release with it, so the
+//! host's record, audit log and restore on start are what they always were. [`PolicyHost::withdraw`] makes
+//! the host hold nothing when that enforcement point lapses or is locked (X3). Once the enforcement point in
+//! `<state_dir>/dist/` has committed an envelope or held an install statement, `swap` and `rollback` refuse with
+//! `dist:legacy-refused` (L2, IS9), and so does a provisioned directory whose floor is missing or cannot be read.
+//! The enforcement point keeps both as marks of its anchor part, so no provisioning reopens the older forms.
+//!
 //! The event line is the event's canon/2 bytes, so the file is byte for byte what Python writes for the
 //! same event. The intent record and the active policy record are canon/2 documents too.
 
+use crate::audit_log::AuditLog;
+use crate::host_audit::{canonical_record, Clock, Fields};
+use crate::host_io::{abspath, atomic_write_bytes, fsync_dir, io_text, remove_file, HostError};
+use crate::pyval::{is_lower_hex, py_strip};
 use crate::{check_envelope, read_ppt_header, sha256_hex, validate_image, verify_pack};
 use prismpath_rs::durable;
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::io::Write;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+
+pub use crate::host_audit::{open_audit, open_audit_signing, open_audit_with, HostAudit};
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-// ------------------------------------------------------------------------------- errors
-
-/// The audit event could not be persisted. The in memory log was not changed; nothing was committed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AuditWriteError(pub String);
-
-impl std::fmt::Display for AuditWriteError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for AuditWriteError {}
-
-/// Everything a host operation can refuse to do. A swap that is merely rejected is not an error: it is
-/// an audited `{"ok": false}` result, unless the caller asked for `strict`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HostError {
-    /// The audit log could not take an event (`AuditWriteError`).
-    Audit(AuditWriteError),
-    /// A state file could not be read or written (an `OSError` in the reference).
-    Io(String),
-    /// The intent record exists and cannot be read (a `RuntimeError` in the reference).
-    IntentUnreadable(String),
-    /// `swap(.., strict)` was refused; the reasons are those of the audited rejection (`SwapRejected`).
-    SwapRejected(Vec<String>),
-    /// A verified manifest whose version is not an integer the host can compare.
-    BadManifest(String),
-    /// A record about to be written has no canonical JSON form (`CanonicalError` in the reference); nothing was written.
-    Canonical(String),
-    /// Raised by the commit hook before the named step.
-    Injected(String),
-}
-
-impl HostError {
-    /// The class name the host trace corpus records for this error.
-    pub fn kind(&self) -> &'static str {
-        match self {
-            HostError::Audit(_) => "AuditWriteError",
-            HostError::Io(_) => "OSError",
-            HostError::IntentUnreadable(_) => "IntentUnreadable",
-            HostError::SwapRejected(_) => "SwapRejected",
-            HostError::BadManifest(_) => "BadManifest",
-            HostError::Canonical(_) => "CanonicalError",
-            HostError::Injected(_) => "Injected",
-        }
-    }
-}
-
-impl std::fmt::Display for HostError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            HostError::Audit(error) => write!(f, "{error}"),
-            HostError::Io(text) => write!(f, "{text}"),
-            HostError::IntentUnreadable(text) => write!(f, "unreadable intent record {text}"),
-            HostError::SwapRejected(reasons) => write!(f, "{}", reasons.join(",")),
-            HostError::BadManifest(text) => write!(f, "{text}"),
-            HostError::Canonical(text) => write!(f, "{text}"),
-            HostError::Injected(step) => write!(f, "injected fault before {step}"),
-        }
-    }
-}
-
-impl std::error::Error for HostError {}
-
-impl From<AuditWriteError> for HostError {
-    fn from(error: AuditWriteError) -> HostError {
-        HostError::Audit(error)
-    }
-}
-
-// ----------------------------------------------------------------------------------- clock
-
-/// The two clocks the protocol reads: epoch microseconds for an event's `ts_us`, and the ISO-8601 second a
-/// policy has been active `since`. Tests replace them with counters so timestamps are part of the
-/// expected bytes.
-#[derive(Clone)]
-pub struct Clock {
-    epoch: Arc<dyn Fn() -> i64 + Send + Sync>,
-    iso: Arc<dyn Fn() -> String + Send + Sync>,
-}
-
-impl Clock {
-    pub fn system() -> Clock {
-        Clock { epoch: Arc::new(now_epoch), iso: Arc::new(now_iso) }
-    }
-
-    pub fn new(
-        epoch: impl Fn() -> i64 + Send + Sync + 'static,
-        iso: impl Fn() -> String + Send + Sync + 'static,
-    ) -> Clock {
-        Clock { epoch: Arc::new(epoch), iso: Arc::new(iso) }
-    }
-}
-
-fn now_epoch() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| i64::try_from(duration.as_micros()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
-}
-
-fn now_iso() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
-    iso_from_epoch(secs)
-}
-
-/// ISO-8601 UTC to the second, matching Python's `isoformat(timespec="seconds")` + `"+00:00"`.
-pub fn iso_from_epoch(secs: u64) -> String {
-    let days = secs / 86_400;
-    let (hour, minute, second) = ((secs % 86_400) / 3600, (secs % 3600) / 60, secs % 60);
-    // civil date from days-since-epoch (Howard Hinnant's algorithm)
-    let shifted_days = days as i64 + 719_468;
-    let era = shifted_days.div_euclid(146_097);
-    let doe = shifted_days.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let mth = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if mth <= 2 { year + 1 } else { year };
-    format!("{year:04}-{mth:02}-{day:02}T{hour:02}:{minute:02}:{second:02}+00:00")
-}
-
-// -------------------------------------------------------------------- files (canon.py)
-
-fn io_text(path: &str, error: &std::io::Error) -> String {
-    format!("{path}: {error}")
-}
-
-/// `canon.atomic_write_bytes`: the old file or the new one, never a torn one. Parent created, temp
-/// file beside the target, flushed and fsynced, then renamed over it.
-fn atomic_write_bytes(path: &str, data: &[u8]) -> Result<(), HostError> {
-    let io = |error: std::io::Error| HostError::Io(io_text(path, &error));
-    if let Some(dir) = std::path::Path::new(path).parent() {
-        if !dir.as_os_str().is_empty() {
-            std::fs::create_dir_all(dir).map_err(io)?;
-        }
-    }
-    let tmp = format!("{path}.tmp");
-    let mut file = std::fs::File::create(&tmp).map_err(|error| HostError::Io(io_text(&tmp, &error)))?;
-    file.write_all(data).map_err(io)?;
-    file.flush().map_err(io)?;
-    file.sync_all().map_err(io)?;
-    drop(file);
-    std::fs::rename(&tmp, path).map_err(io)?;
-    fsync_parent(path)
-}
-
-/// Make a rename or removal in `dir` durable. Windows cannot open a directory, so there it is a no-op.
-fn fsync_dir(dir: &str) -> Result<(), HostError> {
-    #[cfg(unix)]
-    {
-        let dir = if dir.is_empty() { "." } else { dir };
-        std::fs::File::open(dir).and_then(|handle| handle.sync_all()).map_err(|error| HostError::Io(io_text(dir, &error)))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-        Ok(())
-    }
-}
-
-fn fsync_parent(path: &str) -> Result<(), HostError> {
-    fsync_dir(&std::path::Path::new(path).parent().map_or_else(String::new, |dir| dir.to_string_lossy().into_owned()))
-}
-
 const LEGACY_IMAGE: &str = "active.ppt";
+
+/// The audit reason of a start that finds the active image is not the one its record names, an audit reason and not a
+/// cause. The authority is `ACTIVE_IMAGE_DIGEST_MISMATCH` in prismpath/hotswap/policy_host.py, and
+/// prismpath/tests/test_hotswap_audit_reasons.py checks this copy against it.
+pub const ACTIVE_IMAGE_DIGEST_MISMATCH: &str = "image:digest-mismatch";
 
 /// The content addressed image a record names: `active-<sha256>.ppt`.
 pub fn image_file_name(sha256: &str) -> String {
@@ -238,7 +87,7 @@ pub fn image_file_name(sha256: &str) -> String {
 fn is_image_file(name: &str) -> bool {
     name.strip_prefix("active-")
         .and_then(|rest| rest.strip_suffix(".ppt"))
-        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+        .is_some_and(|hex| is_lower_hex(hex, 64))
 }
 
 /// An image file, or the temp file of one, that a finished commit removes unless the record names it.
@@ -247,37 +96,8 @@ fn is_image_leaving(name: &str) -> bool {
     name == LEGACY_IMAGE || is_image_file(name)
 }
 
-/// `os.path.abspath`: joined to the working directory and normalised lexically, no symlink resolved.
-fn abspath(path: &str) -> String {
-    use std::path::Component;
-    let given = std::path::Path::new(path);
-    let joined = if given.is_absolute() {
-        given.to_path_buf()
-    } else {
-        std::env::current_dir().map(|dir| dir.join(given)).unwrap_or_else(|_| given.to_path_buf())
-    };
-    let mut out = std::path::PathBuf::new();
-    for component in joined.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !matches!(out.components().next_back(), None | Some(Component::RootDir)) {
-                    out.pop();
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out.to_string_lossy().into_owned()
-}
-
 fn errno_text(error: &std::io::Error) -> String {
     error.raw_os_error().map_or_else(|| "None".to_string(), |code| code.to_string())
-}
-
-/// Python's `str.strip()`: Unicode white space and the four information separators.
-fn py_strip(text: &str) -> &str {
-    text.trim_matches(|ch: char| ch.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&ch))
 }
 
 /// `int(text.strip() or "0")` for the digits a version file can hold, or `None` where Python raises
@@ -301,229 +121,6 @@ fn py_int(text: &str) -> Option<i128> {
         value = value.saturating_mul(10).saturating_add(i128::from(digit));
     }
     Some(if negative { -value } else { value })
-}
-
-// -------------------------------------------------------------------- Merkle (ledger_ots.py)
-
-/// One step of an inclusion path: the side the sibling is on (`'R'` or `'L'`) and its hash in hex.
-pub type ProofStep = prismpath_rs::merkle::Step;
-
-/// The RFC 6962 Merkle root over hex leaves (`prismpath_rs::merkle`). None for an empty list.
-pub fn merkle_root(leaves_hex: &[String]) -> Option<String> {
-    let leaves: Vec<Vec<u8>> = leaves_hex.iter().map(|leaf| hex::decode(leaf).unwrap_or_default()).collect();
-    prismpath_rs::merkle::root_of_bytes(&leaves).map(hex::encode)
-}
-
-/// `ledger_ots.merkle_root_and_paths`: the root and an inclusion path for every leaf.
-pub fn merkle_root_and_paths(leaves_hex: &[String]) -> (Option<String>, Vec<Vec<ProofStep>>) {
-    let leaves: Vec<Vec<u8>> = leaves_hex.iter().map(|leaf| hex::decode(leaf).unwrap_or_default()).collect();
-    let (root, paths) = prismpath_rs::merkle::root_and_paths_of_bytes(&leaves);
-    (root.map(hex::encode), paths)
-}
-
-/// `ledger_ots.verify_leaf`: fold the path over the leaf and compare with the root.
-pub fn verify_leaf(leaf_hex: &str, path: &[ProofStep], root_hex: &str) -> bool {
-    let Ok(leaf) = hex::decode(leaf_hex) else { return false };
-    let mut steps = Vec::with_capacity(path.len());
-    for (side, sibling_hex) in path {
-        let Ok(sibling) = hex::decode(sibling_hex) else { return false };
-        steps.push((*side == 'R', sibling));
-    }
-    hex::encode(prismpath_rs::merkle::fold(&leaf, &steps)) == root_hex
-}
-
-/// `audit_log.verify`: a leaf's inclusion against a root. An empty root verifies nothing.
-pub fn verify(leaf: &str, proof: &[ProofStep], root: &str) -> bool {
-    !root.is_empty() && verify_leaf(leaf, proof, root)
-}
-
-/// `AuditLog.prove`'s result: `{"path": [...], "peaks": [root]}`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Proof {
-    pub path: Vec<ProofStep>,
-    pub peaks: Vec<String>,
-}
-
-impl Proof {
-    pub fn to_value(&self) -> Value {
-        json!({
-            "path": self.path.iter().map(|(side, hash)| json!([side.to_string(), hash])).collect::<Vec<_>>(),
-            "peaks": self.peaks,
-        })
-    }
-}
-
-// ------------------------------------------------------------------------------ AuditLog
-
-/// The data of one event in insertion order, which is the order the line is written in.
-pub type Fields = Vec<(&'static str, Value)>;
-
-struct AuditState {
-    events: Vec<Value>,
-    leaves: Vec<String>,
-    skipped: Vec<usize>,
-}
-
-/// Append-only JSONL audit log with Merkle-leaf commitment per event. `append` persists the event and
-/// only then commits it to the tree, so an event the file does not hold never has a leaf.
-pub struct AuditLog {
-    pub path: String,
-    state: Mutex<AuditState>,
-    clock: Clock,
-}
-
-/// A record the host writes and later reads back: tagged canon/2 and written as its canon/2 bytes, refused
-/// with nothing written when it has no canon/2 form (a float, an integer beyond plus or minus 2^53 minus
-/// 1), as `canon.canon2_bytes` refuses it in Python.
-fn canonical_record(record: &Value) -> Result<Vec<u8>, HostError> {
-    durable::canon2_bytes(&durable::tagged(record.clone())).map_err(|error| HostError::Canonical(error.to_string()))
-}
-
-/// Every event reaching here was read by `durable::read_document` or was built by `append` from canon/2
-/// checked parts, so it has a form under the encoding it names.
-fn leaf_hex(ev: &Value) -> String {
-    hex::encode(Sha256::digest(durable::document_bytes(ev).expect("an event read or built under its encoding")))
-}
-
-/// The lines of a text file the way Python's universal newline iteration yields them.
-/// The lines of a JSON Lines file of documents: the text split at each line feed and nothing else, so a
-/// carriage return stays in its line and the strict reader refuses it (`prismpath.ledgers.audit_log`).
-fn document_lines(text: &str) -> Vec<&str> {
-    text.split('\n').collect()
-}
-
-impl AuditLog {
-    pub fn open(path: &str) -> Result<AuditLog, HostError> {
-        AuditLog::open_with(path, Clock::system())
-    }
-
-    /// Read the log at `path` (empty path or no file: an empty log). A line that is not JSON is not
-    /// an event: its number is recorded in `skipped` and the log no longer verifies. A file that
-    /// cannot be read, or is not UTF-8, is an error, as in the reference.
-    pub fn open_with(path: &str, clock: Clock) -> Result<AuditLog, HostError> {
-        let mut state = AuditState { events: Vec::new(), leaves: Vec::new(), skipped: Vec::new() };
-        if !path.is_empty() && std::path::Path::new(path).exists() {
-            let bytes = std::fs::read(path).map_err(|error| HostError::Io(io_text(path, &error)))?;
-            let text = String::from_utf8(bytes)
-                .map_err(|error| HostError::Io(format!("{path}: not valid UTF-8: {error}")))?;
-            for (offset, line) in document_lines(&text).into_iter().enumerate() {
-                if py_strip(line).is_empty() {
-                    continue;
-                }
-                match durable::read_document(line) {
-                    Ok(event) => {
-                        state.leaves.push(leaf_hex(&event));
-                        state.events.push(event);
-                    }
-                    Err(_) => state.skipped.push(offset + 1),
-                }
-            }
-        }
-        Ok(AuditLog { path: path.to_string(), state: Mutex::new(state), clock })
-    }
-
-    pub fn events(&self) -> Vec<Value> {
-        locked(&self.state).events.clone()
-    }
-
-    pub fn leaves(&self) -> Vec<String> {
-        locked(&self.state).leaves.clone()
-    }
-
-    /// Line numbers of the lines that were not events.
-    pub fn skipped(&self) -> Vec<usize> {
-        locked(&self.state).skipped.clone()
-    }
-
-    /// Persist the event, then commit it to the tree. Returns `AuditWriteError`, with the log
-    /// unchanged, when the file cannot take it. The line is flushed and fsynced before the leaf exists.
-    pub fn append(&self, actor: &str, action: &str, data: Fields) -> Result<Value, AuditWriteError> {
-        let mut state = locked(&self.state);
-        let index = state.events.len();
-        let ts_us = (self.clock.epoch)();
-        let mut data_map = Map::new();
-        for (key, value) in &data {
-            data_map.insert((*key).to_string(), value.clone());
-        }
-        let event = json!({
-            "idx": index, "id": index.to_string(), "ts_us": ts_us,
-            "actor": actor, "action": action, "data": Value::Object(data_map), "encoding": durable::CANON2,
-        });
-        // canon/2: a float, an out of range integer or nesting too deep is refused before anything is written
-        let mut line = durable::canon2_bytes(&event)
-            .map_err(|error| AuditWriteError(format!("audit event has no canonical JSON form: {error}")))?;
-        let leaf = hex::encode(Sha256::digest(&line));
-        line.push(b'\n');
-        if !self.path.is_empty() {
-            let failed = |error: std::io::Error| {
-                AuditWriteError(format!("audit event not persisted to {}: {error}", self.path))
-            };
-            let absolute = abspath(&self.path);
-            if let Some(dir) = std::path::Path::new(&absolute).parent() {
-                std::fs::create_dir_all(dir).map_err(failed)?;
-            }
-            let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&self.path).map_err(failed)?;
-            file.write_all(&line).map_err(failed)?;
-            file.flush().map_err(failed)?;
-            file.sync_all().map_err(failed)?;
-        }
-        state.leaves.push(leaf);
-        state.events.push(event.clone());
-        Ok(event)
-    }
-
-    /// True when the file holds exactly the events in memory, line for line. A log with no path is
-    /// never persisted and answers false, so an in memory log cannot be mistaken for evidence. A file
-    /// that cannot be read, or is not UTF-8, is an error and not a false, as in the reference.
-    pub fn verify_persisted(&self) -> Result<bool, HostError> {
-        if self.path.is_empty() || !std::path::Path::new(&self.path).exists() {
-            return Ok(false);
-        }
-        let state = locked(&self.state);
-        let bytes = std::fs::read(&self.path).map_err(|error| HostError::Io(io_text(&self.path, &error)))?;
-        let text = String::from_utf8(bytes)
-            .map_err(|error| HostError::Io(format!("{}: not valid UTF-8: {error}", self.path)))?;
-        let mut on_disk = Vec::new();
-        for line in document_lines(&text) {
-            if py_strip(line).is_empty() {
-                continue;
-            }
-            match durable::read_document(line) {
-                Ok(event) => on_disk.push(leaf_hex(&event)),
-                Err(_) => return Ok(false),
-            }
-        }
-        Ok(on_disk == state.leaves)
-    }
-
-    /// The Merkle root over all event leaves (hex); empty string for an empty log.
-    pub fn current_root(&self) -> String {
-        merkle_root(&locked(&self.state).leaves).unwrap_or_default()
-    }
-
-    /// Every leaf's inclusion proof verifies against the current root: structural integrity of what
-    /// is in memory, and nothing about the file. A log with a line that was not an event does not
-    /// verify. `verify_persisted` answers the persistence question.
-    pub fn verify_log(&self) -> bool {
-        let state = locked(&self.state);
-        if !state.skipped.is_empty() {
-            return false;
-        }
-        if state.leaves.is_empty() {
-            return true;
-        }
-        let (root, paths) = merkle_root_and_paths(&state.leaves);
-        let root = root.unwrap_or_default();
-        state.leaves.iter().zip(&paths).all(|(leaf, path)| verify_leaf(leaf, path, &root))
-    }
-
-    /// Inclusion proof for event `leaf_index`; `None` when the index is out of range (an `IndexError`).
-    pub fn prove(&self, leaf_index: i64) -> Option<Proof> {
-        let state = locked(&self.state);
-        let (root, mut paths) = merkle_root_and_paths(&state.leaves);
-        let index = usize::try_from(leaf_index).ok().filter(|index| *index < paths.len())?;
-        Some(Proof { path: paths.swap_remove(index), peaks: root.into_iter().collect() })
-    }
 }
 
 // ---------------------------------------------------------------------------- PolicyHost
@@ -601,8 +198,8 @@ pub struct PolicyHost {
     pub pubkey_paths: Vec<String>,
     pub envelope: Value,
     pub revoked: Vec<String>,
-    pub audit: AuditLog,
-    clock: Clock,
+    pub audit: Mutex<AuditLog>,
+    pub(crate) clock: Clock,
     state: Mutex<HostState>,
     hook: Mutex<Option<CommitHook>>,
     version_path: String,
@@ -635,7 +232,7 @@ impl PolicyHost {
             pubkey_paths,
             envelope,
             revoked,
-            audit: AuditLog::open_with(&audit_file, clock.clone())?,
+            audit: open_audit_with(&audit_file, clock.clone())?,
             clock,
             state: Mutex::new(HostState { active: None, active_file: LEGACY_IMAGE.to_string(), prev: None, recovery_recorded: false }),
             hook: Mutex::new(None),
@@ -707,7 +304,7 @@ impl PolicyHost {
 
     fn clear_pending(&self) -> Result<(), HostError> {
         let path = self.pending_path();
-        match std::fs::remove_file(&path) {
+        match remove_file(&path) {
             Ok(()) => fsync_dir(&self.state_dir),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(HostError::Io(io_text(&path, &error))),
@@ -773,7 +370,7 @@ impl PolicyHost {
             .unwrap_or_default();
         let mut removed = false;
         for name in &leavings {
-            removed |= std::fs::remove_file(format!("{}/{name}", self.state_dir)).is_ok();
+            removed |= remove_file(format!("{}/{name}", self.state_dir)).is_ok();
         }
         if removed {
             let _ = fsync_dir(&self.state_dir);
@@ -851,13 +448,48 @@ impl PolicyHost {
         if Some(&Value::String(sha256_hex(&image))) != record.get("sha256") {
             return self.unreadable(vec![
                 ("to_hash", to_hash),
-                ("reason", json!("image:digest-mismatch")),
+                ("reason", json!(ACTIVE_IMAGE_DIGEST_MISMATCH)),
                 ("result", json!("not_restored")),
             ]);
         }
         state.active = Some(ActivePolicy { record, image });
         state.active_file = name;
         Ok(())
+    }
+
+    /// L2: true when this state directory's enforcement point has committed a distribution envelope, or when it
+    /// was provisioned and its floor file is missing or cannot be read, which is answered the same way (fail
+    /// closed). Only a directory no enforcement point was provisioned in, or one whose readable floor is
+    /// still 0, keeps the older path open.
+    fn distribution_floor(&self) -> bool {
+        let dist = format!("{}/dist", self.state_dir);
+        if crate::dist::install::older_forms_closed_at(&dist) {
+            return true; // L2, IS9: a mark of the anchor part, which no provisioning clears
+        }
+        match std::fs::read(format!("{dist}/floor.json")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::path::Path::new(&format!("{dist}/anchor.json")).exists(),
+            Err(_) => true,
+            Ok(bytes) => !matches!(
+                prismpath_rs::canon2::read(&bytes),
+                Ok(prismpath_rs::canon2::Doc::Obj(members))
+                    if members.iter().any(|(name, value)| name == "seq" && *value == prismpath_rs::canon2::Doc::Int(0))
+            ),
+        }
+    }
+
+    /// The gate every escape hatch passes (D1 to D3): one `hatch` audit event, then true only in a dev build.
+    fn hatch(&self, name: &str) -> Result<bool, HostError> {
+        let dev_build = crate::dist::DEV_BUILD;
+        let mut fields: Fields = vec![
+            ("hatch", json!(name)),
+            ("dev_build", json!(dev_build)),
+            ("result", json!(if dev_build { "allowed" } else { "refused" })),
+        ];
+        if !dev_build {
+            fields.push(("cause", json!(crate::dist::HATCH_REFUSED)));
+        }
+        self.audit.append("distribution", "hatch", fields)?;
+        Ok(dev_build)
     }
 
     fn reject(
@@ -895,7 +527,13 @@ impl PolicyHost {
     /// `HostError::SwapRejected`.
     pub fn swap_with(&self, ppt_path: &str, allow_unsigned: bool, strict: bool) -> Result<Value, HostError> {
         let mut state = locked(&self.state);
+        if self.distribution_floor() {
+            return self.reject(&state, None, Value::Null, vec![crate::dist::LEGACY_REFUSED.to_string()], strict);
+        }
         let pending = self.recover(&mut state)?;
+        // an escape hatch: a dev build lets it through, a production build refuses it and the signed check runs
+        // instead (docs/design/spec-policy-distribution.md, D1, D2)
+        let allow_unsigned = allow_unsigned && self.hatch("--allow-unsigned")?;
         let image = match std::fs::read(ppt_path) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -924,6 +562,18 @@ impl PolicyHost {
                 return self.reject(&state, Some(&to_hash), Value::Null, reasons, strict);
             }
             let verified = verified.expect("ok verify has a manifest");
+            // L3: this host reads only the older `ppt-pack/1` form, and each read says so in the log, as the
+            // reference's does (docs/design/spec-policy-distribution.md, section 17)
+            self.audit.append(
+                "distribution",
+                "legacy_form",
+                vec![
+                    ("form", json!("ppt-pack/1")),
+                    ("reader", json!("policy_host.swap")),
+                    ("sha256", json!(to_hash)),
+                    ("key_id", verified.get("key_id").cloned().unwrap_or(Value::Null)),
+                ],
+            )?;
             let (ok, reasons) = check_envelope(&verified, &image, &self.envelope);
             if !ok {
                 let version = verified.get("version").cloned().unwrap_or(Value::Null);
@@ -974,29 +624,66 @@ impl PolicyHost {
         record.insert("since".into(), json!((self.clock.iso)()));
         record.insert("ppt_path".into(), json!(abspath(ppt_path)));
         let new_active = ActivePolicy { record, image };
+        self.commit_locked(&mut state, new_active, floor_version, Vec::new(), false)
+    }
 
-        // commit: intent, floor, evidence, image, record and flip, clean up; see the module note
+    /// The commit half of a swap, for an image every check has already passed: by `swap` after its own checks,
+    /// and by the distribution enforcement point after the verifier (spec-policy-distribution.md, C4). `record`
+    /// is the active record without the image. Intent, floor when the record has an integer version, evidence,
+    /// image, record and flip, clean up; see the module note. `evidence` adds members to the audit event.
+    pub(crate) fn install_verified(&self, image: Vec<u8>, record: Map<String, Value>, evidence: Fields) -> Result<Value, HostError> {
+        let mut state = locked(&self.state);
+        let floor_version = record.get("version").and_then(Value::as_i64);
+        self.commit_locked(&mut state, ActivePolicy { record, image }, floor_version, evidence, true)
+    }
+
+    /// Commit `new_active`: intent, floor, evidence, image, record and flip, clean up; see the module note.
+    /// With `once`, an install tried again after it died past its evidence does not write that evidence a
+    /// second time: the intent record and the last event of the log are already this install's.
+    fn commit_locked(
+        &self,
+        state: &mut HostState,
+        new_active: ActivePolicy,
+        floor_version: Option<i64>,
+        evidence: Fields,
+        once: bool,
+    ) -> Result<Value, HostError> {
+        let to_hash = new_active.sha256().unwrap_or_default();
+        let field = |name: &str| new_active.field(name);
+        let unsigned = new_active.record.get("unsigned").and_then(Value::as_bool).unwrap_or(false);
+        // An install tried again after it died past its evidence is the same install when the intent record names
+        // its image and version and the log's last event is its evidence, member for member, the distribution
+        // envelope it installs included. A restart of the host writes `swap_incomplete` first, so after one the
+        // evidence is written again.
+        let pending = if once { self.read_pending().ok().flatten() } else { None };
+        let intended = pending.as_ref().is_some_and(|pending| {
+            pending.get("to_hash") == Some(&json!(to_hash)) && pending.get("version") == Some(&field("version")) && pending.get("op").is_none()
+        });
         self.fault(CommitStep::Intent)?;
-        self.write_pending(&to_hash, &manifest_field("version"), None)?;
+        self.write_pending(&to_hash, &field("version"), None)?;
         if let Some(version) = floor_version {
             self.fault(CommitStep::Floor)?;
             self.persist_version(version)?;
         }
         self.fault(CommitStep::Evidence)?;
-        self.audit.append(
-            "policy_host",
-            "swap",
-            vec![
-                ("from_hash", state.active.as_ref().and_then(ActivePolicy::sha256).map_or(Value::Null, Value::String)),
-                ("to_hash", json!(to_hash)),
-                ("version", manifest_field("version")),
-                ("key_id", manifest_field("key_id")),
-                ("envelope_id", manifest_field("envelope_id")),
-                ("unsigned", json!(unsigned)),
-                ("overlay_of", manifest_field("overlay_of")),
-                ("result", json!("accepted")),
-            ],
-        )?;
+        let mut fields: Fields = vec![
+            ("from_hash", state.active.as_ref().and_then(ActivePolicy::sha256).map_or(Value::Null, Value::String)),
+            ("to_hash", json!(to_hash)),
+            ("version", field("version")),
+            ("key_id", field("key_id")),
+            ("envelope_id", field("envelope_id")),
+            ("unsigned", json!(unsigned)),
+            ("overlay_of", field("overlay_of")),
+            ("result", json!("accepted")),
+        ];
+        fields.extend(evidence);
+        let again = intended
+            && self.audit.last_event().is_some_and(|event| {
+                event["action"] == "swap" && fields.iter().all(|(name, value)| event["data"].get(*name) == Some(value))
+            });
+        if !again {
+            self.audit.append("policy_host", "swap", fields)?;
+        }
         let file = self.persist_active(&new_active)?;
         state.prev = state.active.replace(new_active);
         state.active_file = file;
@@ -1004,6 +691,48 @@ impl PolicyHost {
         let mut out = active_value(state.active.as_ref());
         out["ok"] = Value::Bool(true);
         Ok(out)
+    }
+
+    /// Hold no policy from now on: the distribution enforcement point lapsed, is locked or cannot read its trust
+    /// store (spec-policy-distribution.md, X3). The evidence first, then the record, then the images, so a death
+    /// at any step leaves either the old policy or none, never a half.
+    pub fn withdraw(&self, cause: &str) -> Result<Value, HostError> {
+        let mut state = locked(&self.state);
+        let Some(active) = state.active.as_ref() else {
+            // nothing is active, so no install that died part way is still to finish: its intent goes
+            self.clear_pending()?;
+            return Ok(json!({"ok": true, "active": null}));
+        };
+        let from_hash = active.sha256().map_or(Value::Null, Value::String);
+        // a withdraw tried again after it died past its evidence does not write that evidence a second time, in the
+        // same process (a restart writes its own event first, so the tail is then another event)
+        let again = self.audit.last_event().is_some_and(|event| {
+            event["action"] == "withdraw" && event["data"]["from_hash"] == from_hash && event["data"]["cause"] == json!(cause)
+        });
+        if !again {
+            self.audit.append(
+                "policy_host",
+                "withdraw",
+                vec![("from_hash", from_hash), ("cause", json!(cause)), ("result", json!("withdrawn"))],
+            )?;
+        }
+        let path = self.active_record_path();
+        match remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(HostError::Io(io_text(&path, &error))),
+        }
+        fsync_dir(&self.state_dir)?;
+        state.active = None;
+        state.prev = None;
+        state.active_file = String::new();
+        self.finish_commit("")?;
+        Ok(json!({"ok": true, "active": null}))
+    }
+
+    /// The host clock's ISO-8601 second, what a policy's `since` records.
+    pub fn now_iso(&self) -> String {
+        (self.clock.iso)()
     }
 
     pub fn active_info(&self) -> Value {
@@ -1016,6 +745,9 @@ impl PolicyHost {
     /// version floor (anti-rollback still holds against replayed old packs).
     pub fn rollback(&self) -> Result<Value, HostError> {
         let mut state = locked(&self.state);
+        if self.distribution_floor() {
+            return Ok(json!({"ok": false, "reasons": [crate::dist::LEGACY_REFUSED]}));
+        }
         self.recover(&mut state)?;
         let Some(target) = state.prev.clone() else {
             return Ok(json!({"ok": false, "reasons": ["rollback:no-previous"]}));
@@ -1073,5 +805,41 @@ fn active_value(active: Option<&ActivePolicy>) -> Value {
             "unsigned": policy.field("unsigned"), "envelope_id": policy.field("envelope_id"),
             "overlay_of": policy.field("overlay_of"),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(version: i64, image: &[u8]) -> Map<String, Value> {
+        let mut record = Map::new();
+        record.insert("sha256".into(), json!(sha256_hex(image)));
+        record.insert("version".into(), json!(version));
+        record.insert("unsigned".into(), json!(false));
+        record
+    }
+
+    /// An install that died past its evidence and is tried again writes that evidence once, and an install of
+    /// another distribution envelope of the same image and version, after it, writes its own.
+    #[test]
+    fn an_install_tried_again_writes_its_evidence_once_and_another_envelope_its_own() {
+        let dir = std::env::temp_dir().join(format!("pp_host_install_once_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let host = PolicyHost::new(dir.to_str().unwrap(), Vec::new(), json!({}), Vec::new()).unwrap();
+        let image = b"an image".to_vec();
+        let evidence = |envelope: &str| vec![("distribution", json!({"envelope_id": envelope}))];
+        host.set_commit_hook(Some(Box::new(|step| if step == CommitStep::ActiveRecord { Err("died".into()) } else { Ok(()) })));
+        for _ in 0..3 {
+            assert!(host.install_verified(image.clone(), record(1, &image), evidence("e1")).is_err());
+        }
+        host.set_commit_hook(Some(Box::new(|step| if step == CommitStep::ActiveRecord { Err("died".into()) } else { Ok(()) })));
+        assert!(host.install_verified(image.clone(), record(1, &image), evidence("e2")).is_err());
+        host.set_commit_hook(None);
+        host.install_verified(image.clone(), record(1, &image), evidence("e2")).unwrap();
+        let swaps: Vec<Value> =
+            host.audit.events().into_iter().filter(|event| event["action"] == "swap").map(|event| event["data"]["distribution"]["envelope_id"].clone()).collect();
+        assert_eq!(swaps, vec![json!("e1"), json!("e2")]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

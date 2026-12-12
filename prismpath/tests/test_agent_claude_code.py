@@ -21,7 +21,7 @@ one, so these cases are not literal replays:
   * The harness's `/workspace` mount does not exist in Claude Code. trav-5 stays a traversal (109) because of
     its `..`, and `shell-workspace-mount-is-real-dir` shows `/workspace/...` is read as the real directory.
   * unk-1, unk-2 and unk-4 name tools Claude Code does not have (http_get, move_file, exec_shell). Their
-    equivalents are the tool classes the plan names as unknown: WebFetch, and mcp__* tools. They ASK (124)
+    equivalents are the tool classes the classifier reads as unknown: WebFetch, and mcp__* tools. They ASK (124)
     where the harness's rules refused (104).
   * kill-3 and unk-3 differ from the harness in cause only: kill-3 is a shell one liner with `$(`, which the
     adapter reads as unknown, so it asks (124) where the harness refused it as a kill by pattern (105); unk-3
@@ -36,7 +36,8 @@ from pathlib import Path
 
 import pytest
 
-from prismpath.agent import claude_code
+from prismpath.agent import claude_code, zones
+from prismpath.information import fixed as fixed_points
 from prismpath.agent.policy import Policy
 from prismpath.kernel import causes
 
@@ -87,9 +88,13 @@ def _env(case, world):
     return {"CLAUDE_PROJECT_DIR": _fill(case["project_dir"], world)} if case.get("project_dir") else {}
 
 
-@pytest.mark.parametrize("case", FIXTURES, ids=[c["id"] for c in FIXTURES])
+ZONE_FIXTURES = json.loads((Path(__file__).parent / "fixtures" / "claude_code_zone_hooks.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("case", FIXTURES + ZONE_FIXTURES, ids=[c["id"] for c in FIXTURES + ZONE_FIXTURES])
 def test_hook_answer(case, world, policy):
-    result = claude_code.evaluate(_hook_input(case, world), _env(case, world), policy)
+    information_point = fixed_points.fixed(case["zone"]) if "zone" in case else None        # a recorded zone answer for the case
+    result = claude_code.evaluate(_hook_input(case, world), _env(case, world), policy, information_point)
     out = result.answer["hookSpecificOutput"]
     expect = case["expect"]
     assert out["permissionDecision"] == expect["answer"], (result.call, result.reading, result.decision)
@@ -128,6 +133,9 @@ def test_tool_mapping(world):
         call = _call(name, {"file_path": "a.txt", "content": "SECRET"}, world).call
         assert call == {"tool": "write_file", "args": {"path": ws + "/a.txt", "content": ""}}   # content is not read
     assert _call("Glob", {"pattern": "*.py", "path": "src"}, world).call == {"tool": "list_dir", "args": {"path": ws + "/src/*.py"}}
+    assert _call("Glob", {"pattern": "~/*"}, world).call == {"tool": "list_dir", "args": {"path": "~/*"}}
+    assert _call("Read", {"file_path": "~/.ssh/config"}, world).call == {"tool": "read_file", "args": {"path": "~/.ssh/config"}}
+    assert _call("Read", {"file_path": "foo/~bar"}, world).call == {"tool": "read_file", "args": {"path": ws + "/foo/~bar"}}
     assert _call("Grep", {"pattern": "a(b", "path": "src"}, world).call == {"tool": "list_dir", "args": {"path": ws + "/src"}}
     assert _call("LS", {"path": "src"}, world).call == {"tool": "list_dir", "args": {"path": ws + "/src"}}
     assert _call("Bash", {"command": "grep -n 'a b' f"}, world).call == {
@@ -170,7 +178,14 @@ def test_plain_word_grammar(command, argv):
     ("git clean -fd;", {"git_op": "mutating"}), ("git reset --hard;", {"git_op": "mutating"}),
     ("git -C /x status;", {"git_op": "unknown"}), ("git frob;", {"git_op": "unknown"}),
     ("git push; git clean -f;", {"git_op": "mutating"}),
-    ("ls $HOME", None), ("echo h\u00e9", None), ("cat /ws/a;", None), ("skill; killer", None),
+    ("echo x > .claude/settings.json;", {"path_control": True, "command_class": "mutating"}),
+    ("printf y >> .mcp.json", {"path_control": True, "command_class": "mutating"}),
+    ("cat a | tee CLAUDE.md", {"path_control": True, "command_class": "mutating"}),
+    ("rm -r . | head", {"path_control": True, "command_class": "mutating"}),
+    ("find . -delete | head", {"path_control": True, "command_class": "mutating"}),
+    ("cp x . ; ls", None), ("git add . | head", None), ("tar czf a.tgz . | head", None),
+    ("cat .mcp.json | head", None), ("cat .mcp.json 2>&1 | head", None), ("python x.py .claude/settings.json | head", None),
+    ("echo x > notes.txt", None), ("find . -name x | head", None), ("ls $HOME", None), ("echo h\u00e9", None), ("cat /ws/a;", None), ("skill; killer", None),
     ("git status; git commit -m x;", None), ("git reset;", None), ("npm run build;", None),
 ])
 def test_hazard_scan(command, fields):
@@ -215,7 +230,7 @@ def test_default_policy_differs_from_rules_only_in_unreadable_and_shell_mutation
     default = claude_code.load_default_policy()
     names = {"ask": 124}
     for call in ({"tool": "unknown", "args": {}}, {"tool": "run_command", "args": {"argv": ["mytool"]}}):
-        from prismpath.agent import classifier
+        from prismpath.reading import classifier
         raw = classifier.classify(call, classifier.Config.for_workspace(world["ws"]))
         assert rules.decide(rules.reading_bytes(raw)).cause_code == 104
         got = default.decide(default.reading_bytes(raw))
@@ -224,7 +239,7 @@ def test_default_policy_differs_from_rules_only_in_unreadable_and_shell_mutation
     # everything else decides the same under both
     for case in FIXTURES:
         hook_call = claude_code.hook_call(_hook_input(case, world), _env(case, world))
-        from prismpath.agent import classifier
+        from prismpath.reading import classifier
         raw = classifier.classify(hook_call.call, classifier.Config.for_workspace(hook_call.workspace))
         a, b = rules.decide(rules.reading_bytes(raw)), default.decide(default.reading_bytes(raw))
         if raw["command_class"] == "mutating" and raw["path_scope"] != "unknown":
@@ -238,11 +253,11 @@ def test_default_policy_differs_from_rules_only_in_unreadable_and_shell_mutation
 
 
 def test_default_core_is_the_canonical_form_of_its_source():
-    import subprocess, sys
+    from prismpath.kernel import canon2, policy_source
     root = Path(__file__).resolve().parent.parent / "agent" / "policy"
-    done = subprocess.run([sys.executable, "-m", "prismpath", "canonicalize", str(root / "agent_default.src.json")],
-                          capture_output=True, text=True, check=True)
-    assert done.stdout.encode() == (root / "agent_default.core.json").read_bytes()
+    image = (root / "agent_default.core.json").read_bytes()
+    assert policy_source.compile_source((root / "agent_default.rules.md").read_text(encoding="utf-8")) + b"\n" == image
+    assert canon2.canonicalize(image) + b"\n" == image
 
 
 def test_unreadable_cause_is_registered():
